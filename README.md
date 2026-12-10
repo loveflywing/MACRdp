@@ -46,7 +46,8 @@ Windows 连你 Mac 的方式，和连另一台 Windows 电脑完全一样。
 
 ### 方式 A：直接装打包好的 App（推荐给只想用的）
 
-从 Releases 下载 `MacRDP-x.x.dmg`，拖进「应用程序」，然后：
+从 [**Releases**](https://github.com/loveflywing/MACRdp/releases) 下载 `MacRDP-2.1-arm64.dmg`（5.6 MB），
+拖进「应用程序」，然后：
 
 ```bash
 # 首次打开会提示「Apple 无法验证」，这是正常的（没买苹果开发者证书）
@@ -64,7 +65,7 @@ App 是**完全自包含**的：FreeRDP 二进制和全部 10 个依赖库都塞
 ### 方式 B：从源码构建
 
 ```bash
-git clone <本仓库地址> && cd mac-rdp
+git clone https://github.com/loveflywing/MACRdp.git && cd MACRdp
 
 # 1. 装依赖
 brew install cmake ninja openssl@3 uriparser jansson pkg-config
