@@ -1,0 +1,24 @@
+# 构建产物
+app/
+dist/
+build/
+*.dmg
+
+# 凭据 —— 绝对不能提交
+# sam/SAM 里是密码的 NTLM 哈希，等同于明文密码
+sam/
+*.sam
+
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Xcode / Swift
+*.xcuserstate
+xcuserdata/
+.swiftpm/
+
+# 日志
+*.log

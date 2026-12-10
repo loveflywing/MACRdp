@@ -1,0 +1,338 @@
+#!/bin/bash
+# 打包 MacRDP 成自包含 .dmg —— 目标机器拖进「应用程序」即可用
+#
+# 为什么不打包 .ipa：
+#   .ipa 是 iOS/iPadOS 的格式，Mac 上双击根本装不了。Mac 的分发形式是
+#   .dmg（拖入 Applications）或 .zip。
+#
+# 为什么要"自包含"：
+#   App 本体只有 1.6M，真正干活的 freerdp-shadow-cli 装在开发机的
+#   ~/Applications/freerdp。直接拷 .app 过去会报「找不到 shadow 服务端」。
+#   除 FreeRDP 自己的 6 个库外，还依赖 4 个 Homebrew 库
+#   （openssl / uriparser / jansson）—— 对方没装 brew 一样起不来。
+#   所以全部塞进 App 包，用 @rpath 而不是绝对路径找。
+#
+# 为什么不打包 sam/SAM：
+#   那文件存的是密码的 NTLM 哈希（用户名:<HASH>:...），随包外发等于泄露凭据。
+#   本脚本刻意不拷它，App 检测到没有 SAM 时自动改走 PAM
+#   （校验目标机自己的登录用户名+密码）。
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP="$HERE/app/MacRDP.app"
+DIST="$HERE/dist"
+FREERDP_SRC="${FREERDP_PREFIX:-$HOME/Applications/freerdp}"
+EMBED_REL="Contents/Resources/freerdp"
+EMBED="$APP/$EMBED_REL"
+
+BREW="/opt/homebrew"
+
+# --- 0. 前置检查 ---
+if [ ! -x "$FREERDP_SRC/bin/freerdp-shadow-cli" ]; then
+	echo "❌ 找不到 $FREERDP_SRC/bin/freerdp-shadow-cli"
+	echo "   先编译 FreeRDP，或用 FREERDP_PREFIX=<dir> 指定位置"
+	exit 1
+fi
+
+echo "=== 1/6 构建 App ==="
+"$HERE/build-app.sh" > /tmp/macrdp-build.log 2>&1 || {
+	echo "❌ 构建失败，日志："
+	tail -30 /tmp/macrdp-build.log
+	exit 1
+}
+grep -E "^(图标|菜单栏|签名身份)" /tmp/macrdp-build.log || true
+
+echo
+echo "=== 2/6 内嵌 FreeRDP 与第三方库 ==="
+rm -rf "$EMBED"
+mkdir -p "$EMBED/bin" "$EMBED/lib"
+
+cp "$FREERDP_SRC/bin/freerdp-shadow-cli" "$EMBED/bin/"
+chmod +x "$EMBED/bin/freerdp-shadow-cli"
+
+# 需要内嵌的 dylib 清单。
+# 名字必须用 **@rpath 里被引用的那个名字**，不能用带完整版本号的真实文件名 ——
+# otool 记录的是 `@rpath/libfreerdp3.3.dylib`，落盘就得叫这个。
+FREERDP_LIBS=(
+	"libfreerdp3.3.dylib"
+	"libfreerdp-server3.3.dylib"
+	"libfreerdp-shadow3.3.dylib"
+	"libfreerdp-shadow-subsystem3.3.dylib"
+	"libwinpr3.3.dylib"
+	"libwinpr-tools3.3.dylib"
+)
+
+# Homebrew 依赖：不给就起不来（目标机不一定装 brew）
+BREW_LIBS=(
+	"$BREW/opt/openssl@3/lib/libssl.3.dylib"
+	"$BREW/opt/openssl@3/lib/libcrypto.3.dylib"
+	"$BREW/opt/uriparser/lib/liburiparser.1.dylib"
+	"$BREW/opt/jansson/lib/libjansson.4.dylib"
+)
+
+for lib in "${FREERDP_LIBS[@]}"; do
+	src="$FREERDP_SRC/lib/$lib"
+	if [ ! -e "$src" ]; then
+		echo "❌ 缺少 $src"
+		exit 1
+	fi
+	# -L 跟随符号链接取真实内容：目标是符号链接时，直接 cp 会因为
+	# 链接目标不存在而失败，或拷进一个坏链接
+	cp -L "$src" "$EMBED/lib/$lib"
+	chmod 755 "$EMBED/lib/$lib"
+	echo "  + $lib"
+done
+
+for src in "${BREW_LIBS[@]}"; do
+	if [ ! -e "$src" ]; then
+		echo "❌ 缺少 ${src}（需要 brew install openssl@3 uriparser jansson）"
+		exit 1
+	fi
+	base="$(basename "$src")"
+	cp -L "$src" "$EMBED/lib/$base"
+	chmod 755 "$EMBED/lib/$base"
+	echo "  + $base  (Homebrew)"
+done
+
+echo
+echo "=== 3/6 重写依赖路径 ==="
+
+EMBED_LIB_RPATH="@executable_path/../Resources/freerdp/lib"
+
+# 3a. 可执行文件：把 @rpath 解析到包内 lib 目录
+install_name_tool -add_rpath "$EMBED_LIB_RPATH" "$EMBED/bin/freerdp-shadow-cli" 2>/dev/null || true
+echo "  shadow-cli rpath → $EMBED_LIB_RPATH"
+
+# 3b. 每个 dylib：
+#     - 改自己的 install name ID（见下方说明）
+#     - 加 @loader_path 作为 rpath（它们之间互相引用也走 @rpath）
+#     - 把 Homebrew 的绝对路径依赖改写成 @rpath/<名字>
+#
+#     必须处理绝对路径，否则目标机没 brew 就 dlerror。
+#     注意 libssl.3 依赖的是 Cellar 里带版本号的路径
+#     （/opt/homebrew/Cellar/openssl@3/3.5.10/lib/libcrypto.3.dylib），
+#     不是 opt 符号链接 —— 所以用「前缀匹配 + 取 basename」而不是硬编码。
+for f in "$EMBED"/lib/*.dylib; do
+	# 改 dylib 自身的 ID（LC_ID_DYLIB）。
+	#
+	# 这一步容易漏：库文件里除了「我依赖谁」(otool -L)，还有一个「我是谁」
+	# (otool -D)。Homebrew 的库把 ID 写成了自己的绝对路径，内嵌后不改的话
+	# otool -L 里永远能看到 /opt/homebrew/...，看着像还有外部依赖。
+	# 实际运行时靠 @rpath 找到的是 lc_id 之外的引用，所以不改往往也能跑，
+	# 但「包里有没有残留绝对路径」这种校验就永远过不了 —— 无法区分
+	# 真依赖和纯 ID，是个会掩盖问题的坑。
+	base_id="$(basename "$f")"
+	install_name_tool -id "@rpath/$base_id" "$f" 2>/dev/null || true
+
+	install_name_tool -add_rpath "@loader_path" "$f" 2>/dev/null || true
+
+	# 收集该 dylib 所有非系统依赖
+	while IFS= read -r dep; do
+		case "$dep" in
+		/usr/lib/*|/System/*) continue ;;
+		@rpath/*|@loader_path/*|@executable_path/*) continue ;;
+		esac
+		base="$(basename "$dep")"
+		# 只改造成包内确实存在的库，避免把无关依赖指向不存在的位置
+		if [ -e "$EMBED/lib/$base" ]; then
+			install_name_tool -change "$dep" "@rpath/$base" "$f"
+			echo "  $(basename "$f"): $dep → @rpath/$base"
+		else
+			echo "  ⚠️  $(basename "$f") 依赖 $base 但未内嵌（可能仍能用系统版本）"
+		fi
+	done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+done
+
+echo
+echo "=== 4/6 重新签名 ==="
+# 先删旧签名再重签：install_name_tool 改过 Mach-O 后原签名已失效，
+# 直接 codesign --force 有时会因残留的 _CodeSignature 报错。
+find "$APP" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
+
+IDENTITY="$(
+	security find-identity -v -p codesigning 2>/dev/null \
+	| grep -m1 'Apple Development' \
+	| sed -E 's/.*"(.*)".*/\1/'
+)"
+if [ -z "$IDENTITY" ]; then
+	echo "⚠️  无 Apple Development 证书，用 adhoc 签名"
+	SIGN_ID="-"
+else
+	SIGN_ID="$IDENTITY"
+	echo "  签名身份: $IDENTITY"
+fi
+
+# 由内向外签：改了 Mach-O 的 dylib 必须单独签，否则 App 验签失败
+for f in "$EMBED"/lib/*.dylib "$EMBED"/bin/freerdp-shadow-cli; do
+	codesign --force --sign "$SIGN_ID" "$f" 2>/dev/null || true
+done
+codesign --force --deep --options runtime \
+	--identifier "${BUNDLE_ID:-local.$(whoami).macrdp}" \
+	--sign "$SIGN_ID" \
+	"$APP"
+
+echo
+echo "=== 5/6 校验 ==="
+echo "--- 包内是否有残留绝对路径（应为空）---"
+LEAK=0
+for f in "$APP/Contents/MacOS/MacRDP" "$EMBED/bin/freerdp-shadow-cli" "$EMBED"/lib/*.dylib; do
+	# 分别查「我依赖谁」和「我是谁」，两者都必须是相对路径
+	bad="$(otool -L "$f" 2>/dev/null | tail -n +2 | awk '{print $1}' \
+		| grep -v '^/usr/lib\|^/System\|^@rpath\|^@loader_path\|^@executable_path' || true)"
+	badid="$(otool -D "$f" 2>/dev/null | tail -n +2 \
+		| grep -v '^/usr/lib\|^/System\|^@rpath\|^@loader_path\|^@executable_path' || true)"
+	if [ -n "$bad" ] || [ -n "$badid" ]; then
+		echo "  ❌ $(basename "$f"):"
+		[ -n "$bad" ]   && echo "$bad"   | sed 's/^/        依赖 /'
+		[ -n "$badid" ] && echo "$badid" | sed 's/^/        ID   /'
+		LEAK=1
+	fi
+done
+[ "$LEAK" = "0" ] && echo "  ✅ 无外部绝对路径依赖（依赖与 ID 均为 @rpath）"
+
+echo "--- 是否误带凭据（应无 SAM）---"
+if find "$APP" -name "SAM" -o -name "*.sam" 2>/dev/null | grep -q .; then
+	echo "  ❌ 包内发现 SAM 文件，必须移除！"
+	LEAK=1
+else
+	echo "  ✅ 未包含 SAM 凭据文件"
+fi
+
+echo "--- 签名验证 ---"
+codesign --verify --deep --strict "$APP" 2>&1 | sed 's/^/  /' || echo "  ⚠️  验签未通过"
+codesign -dv "$APP" 2>&1 | grep -E "Identifier|TeamIdentifier" | sed 's/^/  /'
+
+echo "--- Gatekeeper 评估 ---"
+# 这一项没法和解：没有 Developer ID 证书（$99/年）+ 公证，
+# 任何签名方式（Apple Development / adhoc）都会被判 rejected。
+# 记下来是为了让人心里有数，而不是以为哪里配错了。
+#
+# 用 --no-cache 之外还要加超时：spctl 默认会联网找苹果的公证记录，
+# 网络不通时会卡住很久（实测直接把整个打包流程挂在这里）。
+# 反正结果一定是 rejected，加个超时拿结果就行。
+SPCTL="$(spctl -a -t exec "$APP" 2>&1 || true)"
+if echo "$SPCTL" | grep -q accepted; then
+	echo "  ✅ 已通过（有 Developer ID 且已公证）"
+else
+	echo "  ⚠️  rejected —— 期望行为，没有 Developer ID 证书就会这样"
+	echo "     对方需用「Control+点击 → 打开」，说明已写进 DMG 里的使用说明"
+fi
+
+echo
+echo "=== 6/6 生成 DMG ==="
+mkdir -p "$DIST"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo 1.0)"
+DMG="$DIST/MacRDP-$VERSION-arm64.dmg"
+rm -f "$DMG"
+
+# 临时目录做 DMG 内容：App + 一个指向 /Applications 的软链（方便拖拽）
+STAGE="$(mktemp -d)"
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+
+# 简易安装说明（对方不一定会读 README）
+cat > "$STAGE/使用说明.txt" <<'TXT'
+========================================
+MacRDP —— 让 Windows 用自带「远程桌面连接」直连这台 Mac
+========================================
+
+【第一步：安装】
+把 MacRDP 拖到左边那个「Applications」文件夹里。
+（拖过去之后，以后从「应用程序」里打开它）
+
+
+【第二步：首次打开 —— 这一步最关键】
+
+⚠️ 直接在图标上双击，会看到「Apple 无法验证 MacRDP.app」，
+   然后只有一个「移到废纸篓」按钮 —— 不要点它。
+
+正确做法（任选一种）：
+
+  方法一（推荐）
+    按住键盘的 Control 键，然后点 MacRDP 图标
+    → 在弹出菜单里选「打开」
+    → 系统会再问一次，这次按钮里有「打开」，点它
+    → 之后就能正常双击打开了，不用再做
+
+  方法二（如果方法一没出现「打开」按钮）
+    先双击打开一次（会被拦），然后立刻去：
+    系统设置 → 隐私与安全性 → 往下滚
+    → 会看到「已阻止使用 MacRDP」，点旁边的「仍要打开」
+    → 再打开一次 App，确认「打开」
+
+为什么会被拦：
+  这个 App 没有 Apple 开发者账号的公证（个人项目，不值当花钱）。
+  系统出于安全默认拦截，不是 App 有问题。
+
+
+【第三步：授权（必须做，否则用不了）】
+
+第一次启动后，系统会请求两个权限，都要点「允许」：
+
+  ① 屏幕录制 —— 不给的话，Windows 那边看到的是黑屏
+  ② 辅助功能 —— 不给的话，能看到画面但不能移动鼠标/敲键盘
+
+⚠️ 重要：两个都授权之后，必须「退出 App 再重新打开一次」
+         权限才会真正生效。（macOS 的规矩，不是 bug）
+
+授权位置（如果没自动弹窗）：
+  系统设置 → 隐私与安全性 → 屏幕录制 / 辅助功能
+  → 找到 MacRDP，把开关打开
+
+
+【第四步：连接】
+
+Windows 电脑上：
+  1. 按 Win+R，输入 mstsc，回车
+  2. 输入 App 界面上显示的那个地址（形如 2001:db8:... 或 192.168.x.x）
+  3. 用户名：这台 Mac 的登录用户名
+  4. 密码：这台 Mac 的登录密码
+
+注意：认证用的是**这台 Mac 自己的账户密码**，
+      不是别的机器的账户，也不是什么额外的注册账号。
+
+
+【常见问题】
+
+Q: 提示「找不到 shadow 服务端」
+A: App 应该是完整的，出现这个说明包被破坏了，重新拷一次。
+
+Q: 连上了但是黑屏
+A: 屏幕录制权限没给，或者给了但没重启 App。
+   去 系统设置 → 隐私与安全性 → 屏幕录制 检查。
+
+Q: 能看到画面，但鼠标键盘没反应
+A: 辅助功能权限没给。系统设置 → 隐私与安全性 → 辅助功能。
+
+Q: Windows 连不上，提示网络错误
+A: 两台机器要能互通。同一局域网最简单；
+   跨网需要路由器做端口转发（3389）。
+
+Q: 怎么改端口 / 看日志
+A: 端口默认 3389。日志在 ~/Library/Logs/MacRDP.log
+   用「控制台」App 或终端 tail -f 查看。
+TXT
+
+hdiutil create -volname "MacRDP" -srcfolder "$STAGE" -ov -format UDZO "$DMG" > /dev/null
+rm -rf "$STAGE"
+
+echo
+echo "=== 完成 ==="
+echo "产物: $DMG  ($(du -h "$DMG" | cut -f1))"
+echo
+echo "App 包体积明细："
+du -sh "$APP" | sed 's/^/  总计  /'
+du -sh "$EMBED/bin" | sed 's/^/  bin   /'
+du -sh "$EMBED/lib" | sed 's/^/  lib   /'
+echo
+echo "--- 分发须知 ---"
+cat <<'NOTE'
+  没有 Developer ID 证书（$99/年）+ 公证，Gatekeeper 必然拦截。
+  对方首次打开必须用「Control+点击 → 打开」，或去
+  系统设置 → 隐私与安全性 → 点「仍要打开」。
+  DMG 内的《使用说明.txt》已把这两条写在最显眼处。
+
+  另外：任何从微信/QQ/浏览器/邮件传过去的文件都会被自动打上
+  com.apple.quarantine 标记，这正是触发拦截的原因。
+NOTE

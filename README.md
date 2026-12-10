@@ -1,0 +1,345 @@
+# MacRDP
+
+**把 Mac 变成真正的 RDP 服务器，让 Windows 用系统自带的「远程桌面连接」直接连进来。**
+
+不用装客户端（Windows 那边开箱即用），不用注册账号，不用经过任何第三方服务器中转。
+Windows 连你 Mac 的方式，和连另一台 Windows 电脑完全一样。
+
+```
+┌─────────────┐        标准 RDP 协议          ┌──────────────────┐
+│  Windows    │  ───────────────────────────► │  Mac             │
+│  mstsc.exe  │        TCP 3389               │  FreeRDP shadow  │
+│  （系统自带）│  ◄─────────────────────────── │  + 本机账户认证   │
+└─────────────┘         4K 60fps              └──────────────────┘
+             不需注册 / 不装客户端 / 不经第三方
+```
+
+---
+
+## 它解决什么问题
+
+| 方案 | 问题 |
+|------|------|
+| **ToDesk / 向日葵 / UU远程** | 两边都要装客户端；注册账号；画面经厂商服务器中转；免费版限速限画质 |
+| **macOS 自带屏幕共享（VNC）** | 协议老，效率低；4K 下画面糊、拖影严重；Windows 端还得装 VNC 客户端 |
+| **Parsec / Moonlight** | 为游戏串流设计，不是远程办公；多显示器、剪贴板、分辨率自适应都不行 |
+| **MacRDP** | Windows 系统自带客户端直连，4K60，H.264 硬件编码，剪贴板互通，无第三方 |
+
+底层是 [FreeRDP](https://github.com/FreeRDP/FreeRDP) 的 shadow server 加上一个原生 macOS 界面，
+外加一处我们自己打的补丁（见[「抓屏按需启动」](#抓屏按需启动)）。
+
+---
+
+## 环境要求
+
+| 项目 | 要求 |
+|------|------|
+| **Mac（服务端）** | Apple Silicon，macOS 26.0+（在 macOS 27 上开发验证） |
+| **Windows（客户端）** | Windows 10 / 11，自带 `mstsc` 即可 |
+| **网络** | 两端能互访即可。公网直连通常需要 IPv6（见[网络怎么通](#网络怎么通)） |
+
+> Intel Mac 理论上可用，但本项目只在 Apple Silicon 上编译验证过（`-target arm64-apple-macosx26.0`）。
+
+---
+
+## 两种安装方式
+
+### 方式 A：直接装打包好的 App（推荐给只想用的）
+
+从 Releases 下载 `MacRDP-x.x.dmg`，拖进「应用程序」，然后：
+
+```bash
+# 首次打开会提示「Apple 无法验证」，这是正常的（没买苹果开发者证书）
+# 去「系统设置 → 隐私与安全性」，滚到底部点「仍要打开」
+xattr -dr com.apple.quarantine /Applications/MacRDP.app   # 或者用这条命令
+open /Applications/MacRDP.app
+```
+
+App 是**完全自包含**的：FreeRDP 二进制和全部 10 个依赖库都塞在包内，
+不需要 `brew install` 任何东西。已验证零外部依赖（`DYLD_PRINT_LIBRARIES` 检查无 `/opt/homebrew`）。
+
+首次启动会要求**屏幕录制权限**（系统设置 → 隐私与安全性 → 屏幕录制），必须给，
+否则抓不到画面。给完权限需要重启一次 App。
+
+### 方式 B：从源码构建
+
+```bash
+git clone <本仓库地址> && cd mac-rdp
+
+# 1. 装依赖
+brew install cmake ninja openssl@3 uriparser jansson pkg-config
+
+# 2. 编译 FreeRDP（带 server + shadow + VideoToolbox 硬编）
+git clone -b 3.34.2 --depth 1 https://github.com/FreeRDP/FreeRDP.git /tmp/freerdp-src
+cd /tmp/freerdp-src
+
+# 2.1 打上「抓屏按需启动」补丁（可选，但强烈建议，见下方说明）
+patch -p0 < /path/to/mac-rdp/patches/0001-defer-capture-until-client-connects.patch
+
+cmake -B build -G Ninja \
+  -DCMAKE_INSTALL_PREFIX="$HOME/Applications/freerdp" \
+  -DWITH_SERVER=ON -DWITH_SHADOW=ON \
+  -DWITH_APPLE_VIDEOTOOLBOX=ON -DWITH_GFX_H264=ON \
+  -DWITH_PAM=ON -DWITH_MANPAGES=OFF
+cmake --build build -j8
+cmake --install build
+
+# 3. 回到项目目录构建 App
+cd /path/to/mac-rdp
+./build-app.sh
+open app/MacRDP.app
+```
+
+`build-app.sh` 会自动找 `Apple Development` 证书签名；找不到就退化成 adhoc 签名
+（能跑，但每次重编译 TCC 权限都要重新授权一遍）。
+
+想打包成可分发的 DMG：`./package-dmg.sh`，产物在 `dist/`。
+
+---
+
+## 怎么用
+
+### Mac 这边
+
+1. 打开 MacRDP.app，点「启动」
+2. 界面上会显示形如 `[2001:db8::1]:3389` 或 `192.168.1.20:3389` 的连接地址
+3. 点地址框直接复制
+
+界面下方会实时显示**谁连进来了**：对端 IP、端口、是公网还是局域网。
+多个客户端同时连也行，会话数会自动统计。
+
+### Windows 这边
+
+按 `Win + R`，输入 `mstsc`，回车：
+
+- **计算机**：粘贴上一步复制的地址（IPv6 要带方括号，复制出来就是对的）
+- **用户名 / 密码**：这台 **Mac 的登录用户名和密码**
+
+也可以在 mstsc 里「显示选项 → 本地资源 → 剪贴板」勾上，实现两边复制粘贴互通。
+仓库里的 `win/MacRDP.rdp` 是一份调好参数的配置，改掉地址和用户名就能双击用。
+
+> **关于密码**：MacRDP 校验的是你 Mac 的开机登录密码。
+> 走的是 PAM 直通（macOS 的 `checkpw`），没有任何凭据文件落盘，
+> 密码只在一次校验中使用。
+
+---
+
+## 网络怎么通
+
+这部分是很多人卡住的地方，说清楚。
+
+### 同一个局域网
+
+最简单：Mac 和 Windows 连同一个路由器，Windows 直接填 Mac 的局域网 IP（`192.168.x.x`）就行。
+
+### 跨公网
+
+**推荐 IPv6 直连。** 原因：
+
+- 中国教育网（CERNET）和多数家宽已经下发公网 IPv6
+- IPv6 **没有 NAT**，不用做端口映射，Mac 拿到地址就能被连
+- IPv4 公网直连基本走不通：家宽没公网 IP，校园网入站被防火墙拦
+
+验证方法：
+
+```powershell
+# Windows 上测
+ping -6 <你的IPv6地址>
+Test-NetConnection -ComputerName <你的IPv6地址> -Port 3389
+```
+
+如果 Windows 没有 IPv6，就得用 IPv4 方案，那就需要：
+
+- 路由器上给 Mac 做**端口转发**（3389 → Mac 的局域网 IP）
+- 或者用 Tailscale / ZeroTier 组虚拟局域网（也是零配置，但需要装客户端，失去「开箱即用」优势）
+
+### 防火墙
+
+macOS 的应用程序防火墙默认可能拦入站连接。如果连不上：
+
+```bash
+sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add \
+  /Applications/MacRDP.app/Contents/Resources/freerdp/bin/freerdp-shadow-cli
+sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp \
+  /Applications/MacRDP.app/Contents/Resources/freerdp/bin/freerdp-shadow-cli
+```
+
+---
+
+## 抓屏按需启动
+
+这是本项目打的那一个补丁，值得单独说。
+
+FreeRDP 原版的 macOS shadow server 一启动就立刻开始抓屏。
+macOS 对此的反应是在菜单栏弹一个常驻提示：
+
+> **正在共享这台 Mac**（屏幕录制图标）
+
+问题是：**这个提示一弹出来就不会消失，哪怕根本没有客户端在连。**
+你只是让服务待命，系统却一直在告诉你「有人在看你的屏幕」。
+
+`patches/0001-defer-capture-until-client-connects.patch` 改的就是这个：
+把 `mac_capture_start()` 从「服务启动时」推迟到「第一个客户端连上时」，
+断开后自动释放。效果：
+
+- 待命时 → 菜单栏干净，无任何提示
+- 有人连进来 → 提示出现（这时候本来就该出现）
+- 断开 → 提示消失，抓屏资源释放
+
+副作用：客户端连上后要等几十毫秒才出第一帧。实测感知不到。
+
+---
+
+## 技术实现要点
+
+想了解细节或者想改代码，看这几处：
+
+| 关注点 | 位置 |
+|--------|------|
+| 服务启停、lsof 取会话、认证方式选择 | `src/ServerController.swift` |
+| 界面布局、连接来源展示 | `src/ContentView.swift` |
+| 窗口创建、菜单栏图标 | `src/main.swift` |
+| 抓屏延迟补丁 | `patches/` |
+| 图标生成（SVG → icns） | `tools/make-icon.swift`、`tools/svgpath2cg.py` |
+
+几个踩过的坑，写在这里省得你重踩：
+
+- **认证方式只有两种，不能都要。** 开 `/sec:nla` 就走 SAM 文件校验 NTLM 哈希；
+  `/sec:tls` 才走 PAM。看 `shadow_client.c` 的判断是
+  `if (authentication && !(NlaSecurity || ExtSecurity))` 才调 PAM ——
+  **开了 NLA 反而进不去 PAM**。而 FreeRDP 的帮助文本说「要 PAM 就加 `-sec-nla`」是**反的**。
+- **不能用 AVC 编码。** Windows 客户端返回的 flags 是空的，FreeRDP 乐观假定支持 AVC，
+  发过去的 H.264 帧客户端解不了 → 黑屏或闪退。用 `+gfx-progressive` 才是通用解。
+- **`freerdp-shadow-cli` 的 stdout 块缓冲。** 接到管道上会攒够 4KB 才 flush，
+  GUI 一行日志都收不到。必须直接重定向到文件，GUI 再去读文件。
+- **macOS 双栈会重复报同一个连接。** 一次连接产生 IPv4 + IPv6 两条 ESTABLISHED 记录，
+  统计会话数必须按对端地址去重，并把 `::ffff:` 前缀剥掉归一化。
+
+更详细的排查记录在 [DEVELOPMENT.md](DEVELOPMENT.md)。
+
+---
+
+## 已知限制
+
+- **声音不传。** 目前只传画面和剪贴板。需要声音得改 FreeRDP 的 audio redirection，没做。
+- **不能多显示器分别映射。** Windows 端会看到一个合并的大桌面。
+- **需要 macOS 26+。** 因为用了 ScreenCaptureKit 的新接口；低版本没测。
+- **没做公证（notarization）。** 首次打开要手动绕过 Gatekeeper。
+  真要做需要苹果开发者账号（$99/年）。
+- **只有 Apple Silicon 的构建脚本。** Intel 需要改 `-target` 参数。
+
+---
+
+## 安全说明
+
+远程桌面服务本身是有风险的。请认真读这几条：
+
+1. **务必用强密码。** 服务暴露在公网，密码就是唯一防线。加密连接也扛不住弱口令。
+2. **不要用默认端口。** 改成 3389 之外的值能挡掉大量自动化扫描。
+3. **用完就停。** 界面上的「停止」按钮就是为了这个。长期挂着没有意义。
+4. **信任网络。** 不要在公共 Wi-Fi 环境下开着服务。IPv6 直连意味着没有 NAT 挡在中间。
+5. **本项目不做任何数据上传。** 没有遥测、没有统计、没有回连任何服务器。
+   代码全在这里，可以自己读。
+
+---
+
+## 常见问题
+
+<details>
+<summary><b>连上了但黑屏</b></summary>
+
+- 检查屏幕录制权限是否给了（系统设置 → 隐私与安全性 → 屏幕录制）
+- Mac 是否处于睡眠状态？合盖/休眠时显示器关闭，抓屏必然失败
+- Windows 端编解码器问题：mstsc 里关掉「体验 → 检测连接质量」自动调整试试
+</details>
+
+<details>
+<summary><b>连不上（超时）</b></summary>
+
+按顺序查：
+
+```bash
+# Mac 上：服务真的在监听吗
+lsof -nP -iTCP:3389 -sTCP:LISTEN
+
+# Windows 上：端口通吗
+Test-NetConnection -ComputerName <地址> -Port 3389
+```
+
+- 监听正常但端口不通 → 防火墙（见[网络怎么通](#网络怎么通)）
+- 端口通但认证失败 → 用户名/密码不对，注意要用 **Mac 的登录名**，不是 Apple ID
+</details>
+
+<details>
+<summary><b>提示「Apple 无法验证 MacRDP.app」</b></summary>
+
+这是 Gatekeeper 在拦。原因：本项目用的是 adhoc 或 Apple Development 签名，
+**不是 Developer ID 签名 + 公证**，而后者需要付费开发者账号。
+
+绕过方法：右键点 App → 「打开」→ 弹窗里再点「打开」。
+或者命令行 `xattr -dr com.apple.quarantine /Applications/MacRDP.app`。
+
+只要不是从网络下载的（比如自己编译的），不会有这个提示。
+</details>
+
+<details>
+<summary><b>画面卡 / 帧率低</b></summary>
+
+- 检查是不是走了软件编码。日志里应该有 VideoToolbox 相关字样
+- 码率可以调：默认 80Mbps，宽带不够就降
+- IPv6 链路质量差也是常见原因，`ping -6` 看丢包
+</details>
+
+<details>
+<summary><b>重启后要重新给屏幕录制权限</b></summary>
+
+说明 App 是 adhoc 签名的。adhoc 签名的 cdhash 每次编译都变，TCC 认不出来就是新 App。
+
+解法：
+- 装一个 Apple Development 证书（免费，有 Apple ID 就能申请），`build-app.sh` 会自动用
+- 或者打包一次就别再重编译了
+</details>
+
+<details>
+<summary><b>能在 Intel Mac 上用吗</b></summary>
+
+理论上可以，改 `build-app.sh` 里的 `-target arm64-apple-macosx26.0` 为
+`x86_64-apple-macosx26.0`，FreeRDP 也要重新编译。但没验证过，
+ScreenCaptureKit 在 Intel 上的行为可能不同。
+</details>
+
+---
+
+## 项目结构
+
+```
+mac-rdp/
+├── README.md                 ← 你正在看的
+├── DEVELOPMENT.md            ← 开发踩坑记录（1185 行，很详细）
+├── build-app.sh              ← 构建 MacRDP.app
+├── package-dmg.sh            ← 打包成自包含 DMG
+├── run-shadow.sh             ← 命令行版启动脚本（跳过 GUI，调试用）
+├── src/
+│   ├── main.swift            ← 入口、窗口、菜单栏
+│   ├── ServerController.swift ← 核心逻辑（启停、lsof、认证）
+│   ├── ContentView.swift     ← SwiftUI 界面
+│   └── legacy-launcher.sh    ← 最早的纯 bash 启动器（历史遗留）
+├── patches/
+│   ├── 0001-defer-capture-until-client-connects.patch
+│   ├── mac_shadow.c.patched  ← 打补丁后的完整文件（方便对照）
+│   └── README.md
+├── tools/
+│   ├── make-icon.swift       ← 生成 AppIcon.icns
+│   └── svgpath2cg.py         ← SVG 路径转 CGPath
+├── assets/                   ← 图标素材
+└── win/
+    └── MacRDP.rdp            ← Windows 端预配置好的 mstsc 配置
+```
+
+---
+
+## 许可
+
+代码 MIT。FreeRDP 本身是 Apache 2.0，使用时请遵守其许可。
+
+本项目与 FreeRDP 官方无关，是第三方封装。
