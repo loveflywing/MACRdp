@@ -531,8 +531,21 @@ make install
 ```
 
 `make install` 是必须的 —— App 通过 `DYLD_LIBRARY_PATH` 在
-`$HOME/Applications/freerdp` 找库，只 build 不 install 会用到旧库（这个坑踩过）。
+`$HOME/Applications/freerdp` 找库，只 build 不 install 会用到旧库。
 换位置用 `FREERDP_PREFIX=<目录>` 告诉 App。
+
+> ⚠️ **`package-dmg.sh` 是从 `~/Applications/freerdp` 拷库的，不是从一个项目目录。**
+> 所以「改完源码只 build、没 install」会打出一个**版本号是新的、代码是旧的**的包 ——
+> 而且完全没有任何报错。这个坑真的踩了（v2.3 首发包就是这样发出去的）。
+>
+> 现在 `package-dmg.sh` 里加了一道**运行时校验**：先检查源库是否包含
+> `picture %ux%u ... borders` 这个 v2.3 标识串，不包含就直接报错退出。
+> 手动核对也可以：
+>
+> ```bash
+> strings ~/Applications/freerdp/lib/libfreerdp-shadow-subsystem3.3.dylib \
+>   | grep "picture %"      # 必须有输出
+> ```
 
 ## 改完源码后必须重跑 package-dmg.sh
 

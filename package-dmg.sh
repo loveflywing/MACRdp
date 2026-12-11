@@ -35,6 +35,33 @@ if [ ! -x "$FREERDP_SRC/bin/freerdp-shadow-cli" ]; then
 	exit 1
 fi
 
+# 源库必须真的含有本项目的补丁代码。
+#
+# 为什么要有这一步：本脚本是从 $FREERDP_SRC（默认 ~/Applications/freerdp）
+# 拷库的，而不是从某个项目构建目录。所以「改了源码、只 build、忘了 make install」
+# 会打出一个**版本号是新的、代码是旧的**的包，而且全程没有任何报错 ——
+# v2.3 首发包就是这么发出去的，用户装上后发现黑边问题还在。
+#
+# 判据用 v2.3 的布局日志格式串：它只在 mac_shadow.c 打完补丁编译后才存在，
+# 上游原版绝对不会有。
+PATCH_PROBE="picture %ux%u at"
+SRC_LIB="$FREERDP_SRC/lib/libfreerdp-shadow-subsystem3.3.dylib"
+if [ ! -e "$SRC_LIB" ]; then
+	echo "❌ 找不到 $SRC_LIB"
+	exit 1
+fi
+if ! strings "$SRC_LIB" 2>/dev/null | grep -q "$PATCH_PROBE"; then
+	echo "❌ $SRC_LIB 里没有本项目补丁的代码（缺 \"$PATCH_PROBE\"）"
+	echo ""
+	echo "   这几乎肯定是「只 build 了、没 make install」。修法："
+	echo "     cd <FreeRDP 构建目录> && make install"
+	echo ""
+	echo "   或者本来就装到了别处："
+	echo "     FREERDP_PREFIX=<你的前缀> ./package-dmg.sh"
+	exit 1
+fi
+echo "✅ 源库含本项目补丁（$PATCH_PROBE）"
+
 echo "=== 1/6 构建 App ==="
 "$HERE/build-app.sh" > /tmp/macrdp-build.log 2>&1 || {
 	echo "❌ 构建失败，日志："
