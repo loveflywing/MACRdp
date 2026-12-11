@@ -123,6 +123,63 @@ open app/MacRDP.app
 > 走的是 PAM 直通（macOS 的 `checkpw`），没有任何凭据文件落盘，
 > 密码只在一次校验中使用。
 
+### 报「没有授权此用户进行远程登录」怎么办
+
+Windows 弹这个提示时，**它几乎从来不是真的账号权限问题**。
+这句话是 RDP 协议里 `ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES` 的中文翻译，
+而本项目只有一处会发它 —— 服务器端认证没通过。
+
+按下面顺序查，一条命令就能定位：
+
+```bash
+grep "login attempt\|login refused" ~/Library/Logs/MacRDP.log | tail -3
+```
+
+日志会直接告诉你三种情况之一：
+
+| 日志内容 | 真实原因 | 怎么修 |
+|---|---|---|
+| `password=(empty)` | **密码没送到服务器** | 关掉 CredSSP，见下 |
+| `user=(empty)` | 用户名没送 | 在 mstsc 里显式填 Mac 的用户名 |
+| `login as 'xxx' refused` | 用户名不对 | 必须是 Mac 的用户名，**不能带域名或邮箱** |
+
+#### 最常见：CredSSP 把密码吃掉了
+
+`.rdp` 文件里如果有 `enablecredsspsupport:i:1`，Windows 会走 CredSSP（NLA）协商。
+而本项目服务器端 **NLA 是关闭的**（用 PAM 直连），协商降级的过程会丢掉密码字段。
+服务器收到空密码 → 报「没有授权此用户进行远程登录」。
+
+**改 `.rdp` 文件，把这一行设成 0：**
+
+```
+enablecredsspsupport:i:0
+```
+
+仓库里的 `win/MacRDP.rdp` 已经是 `i:0`。
+
+> 为什么不用 NLA：NLA 需要 SAM 凭据文件（里面是密码的 NTLM 哈希，等同于明文）。
+> 本项目刻意不落地任何凭据，用 PAM 直通校验真实密码 —— 代价就是要关掉 CredSSP。
+
+#### 用户名必须是 Mac 的短用户名，且精确匹配
+
+```
+✓ longjing
+✗ Longjing                              （大小写敏感）
+✗ longjing@mac                          （带了主机名）
+✗ longjing.local                        （带了域名）
+✗ administrator                          （Windows 习惯填法）
+✗ 你的邮箱                               （Apple ID 不是登录名）
+```
+
+不确定的话，在 Mac 终端跑 `whoami` 或 `id -un`，输出的那个就是。
+
+#### 排查时先看这个时间差
+
+`服务器端日志的时间差` 能区分两类问题：
+
+- **几秒内就失败**（≤2 秒）→ 用户名不匹配，代码在 PAM 之前就拦掉了
+- **7 秒左右才失败** → 密码到了 PAM，但校验没过（或密码是空的）
+
 ---
 
 ## 网络怎么通

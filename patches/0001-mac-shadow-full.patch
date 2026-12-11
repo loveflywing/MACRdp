@@ -117,7 +117,59 @@
  		MONITOR_DEF* monitor = &monitors[x];
  		monitor->left = (INT32)(rect.origin.x - minX);
  		monitor->top = (INT32)(rect.origin.y - minY);
-@@ -619,6 +692,10 @@
+@@ -543,13 +616,49 @@
+                                        WINPR_ATTR_UNUSED rdpShadowClient* client, const char* user,
+                                        WINPR_ATTR_UNUSED const char* domain, const char* password)
+ {
+-	if (!user || !password)
++	/* 本项目补丁：认证入口必须把"收到的到底是什么"打出来。
++ *
++ * 原来这里第一句是：
++ *     if (!user || !password) return -1;
++ * 静默返回，一个字都不记。结果客户端只看到「没有授权此用户进行远程登录」，
++ * 服务端日志除了 client authentication failure: -1 之外什么都没有，
++ * 完全无法判断是"用户名不对"还是"密码没传过来"。
++ *
++ * 这是远程桌面最常见的报障场景，必须能分辨：
++ *   - user 为 NULL / 空    → 客户端没送用户名（CredSSP 协商降级常见）
++ *   - password 为 NULL     → 密码没传过来（enablecredsspsupport 的典型后果）
++ *   - user 不匹配本机用户  → 填错了，或者 Windows 自动带了域名前缀 */
++	/* 用 WLog_ERR 而不是 WLog_INFO：App 以 /log-level:INFO 启动，
++	 * 但 WLog_INFO 在这条路径上实测不落地（被 winpr 的默认级别过滤）。
++	 * 排查认证问题时这条信息必须可见，所以用 ERR。
++	 * 它每次连接只打一行，不影响正常日志阅读。 */
++	WLog_ERR(TAG, "login attempt: user=%s domain=%s password=%s",
++	         (user && user[0]) ? user : "(empty)", (domain && domain[0]) ? domain : "(empty)",
++	         (password && password[0]) ? "(given)" : "(empty)");
++
++	if (!user || !user[0])
++	{
++		WLog_ERR(TAG, "login refused: the client sent no user name");
+ 		return -1;
++	}
+ 
++	if (!password || !password[0])
++	{
++		WLog_ERR(TAG, "login refused: no password for '%s'. "
++		              "On Windows, turn off 'CredSSP' in the .rdp file "
++		              "(enablecredsspsupport:i:0) or type the password again",
++		         user);
++		return -1;
++	}
++
+ 	const struct passwd* owner = getpwuid(getuid());
+ 	if (!owner || !owner->pw_name || (strcmp(owner->pw_name, user) != 0))
+ 	{
+-		WLog_ERR(TAG, "login as '%s' refused: this screen belongs to '%s'", user,
++		WLog_ERR(TAG,
++		         "login as '%s' refused: this screen belongs to '%s'. "
++		         "On Windows the user name must be exactly '%s' "
++		         "(no domain prefix, no e-mail address)",
++		         user, (owner && owner->pw_name) ? owner->pw_name : "?",
+ 		         (owner && owner->pw_name) ? owner->pw_name : "?");
+ 		return -1;
+ 	}
+@@ -619,6 +728,10 @@
  {
  	macShadowSubsystem* mac = (macShadowSubsystem*)context;
  	WINPR_ASSERT(mac);
@@ -128,7 +180,7 @@
  
  	/* the subsystem thread makes a new stream once the display is back */
  	(void)SetEvent(mac->lostEvent);
-@@ -1236,27 +1313,48 @@
+@@ -1236,27 +1349,48 @@
  	if (message->Free)
  		message->Free(message);
  }
@@ -188,7 +240,7 @@
  	/* the clients get the whole screen again with the first frame */
  	mac_shadow_refresh(mac);
  	return TRUE;
-@@ -1322,6 +1420,8 @@
+@@ -1322,6 +1456,8 @@
  	mac_shadow_set_virtual_screen(subsystem, count);
  	mac->display = ids[selected];
  	mac->bounds = bounds[selected];
@@ -197,7 +249,7 @@
  	mac->width = width;
  	mac->height = height;
  	mac->config.display = mac->display;
-@@ -1353,12 +1453,57 @@
+@@ -1353,12 +1489,57 @@
  		return;
  	mac->displaysChecked = now;
  
@@ -257,7 +309,7 @@
  	mac_shadow_displays_changed(mac, lost);
  }
  
-@@ -1500,6 +1645,8 @@
+@@ -1500,6 +1681,8 @@
  	const MONITOR_DEF* monitor = &subsystem->monitors[subsystem->selectedMonitor];
  	mac->display = ids[subsystem->selectedMonitor];
  	mac->bounds = bounds[subsystem->selectedMonitor];
@@ -266,7 +318,7 @@
  	/* the surface has the size of the display in points: on a Retina display
  	 * ScreenCaptureKit scales the picture down to it */
  	mac->width = (UINT32)(monitor->right - monitor->left + 1);
-@@ -1552,7 +1699,7 @@
+@@ -1552,7 +1735,7 @@
  	const macCaptureConfig config = { .display = mac->display,
  		                              .width = mac->width,
  		                              .height = mac->height,
@@ -275,7 +327,7 @@
  		                              /* the clients draw the cursor */
  		                              .showCursor = FALSE,
  		                              .audio = audio,
-@@ -1564,9 +1711,25 @@
+@@ -1564,9 +1747,25 @@
  		                              .context = mac };
  	mac->config = config;
  
@@ -302,7 +354,7 @@
  
  	/* without it the rest works: the clients simply get no clipboard channel */
  	mac->clipboard = mac_clipboard_new(subsystem->server);
-@@ -1700,13 +1863,194 @@
+@@ -1700,13 +1899,194 @@
  
  /* A connected client keeps the display awake: when it turns off there is
   * nothing left to capture. The first client also wakes it, if it slept. */
@@ -497,7 +549,7 @@
  	/* the client is remembered, not only counted: mayInteract can change until it
  	 * leaves, and the disconnect must undo exactly what is done here */
  	if (mac->resize && client->mayInteract)
-@@ -1755,11 +2099,19 @@
+@@ -1755,11 +2135,19 @@
  	WINPR_ASSERT(client);
  
  	BOOL restore = FALSE;
@@ -520,7 +572,7 @@
  	}
  	if (mac->resize)
  	{
-@@ -1776,6 +2128,11 @@
+@@ -1776,6 +2164,11 @@
  	}
  	LeaveCriticalSection(&mac->clientLock);
  
@@ -532,7 +584,7 @@
  	if (restore && !MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_RESTORE_MODE,
  	                                  nullptr, nullptr))
  		WLog_WARN(TAG, "cannot ask for the display's own mode");
-@@ -1797,11 +2154,12 @@
+@@ -1797,11 +2190,12 @@
  		return -1;
  	}
  
