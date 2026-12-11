@@ -386,11 +386,111 @@ mac_shadow_displays_changed();                  // 判定「显示器变了」�
 > 想进桌面仍然要输入密码 —— 这是 macOS 的安全设计，不能也不该绕过。
 > 唤醒显示器后 Mac 自己的屏也会亮，因为抓屏必须有像素可抓。
 
+### 死因五：唤醒判据恒为真，重试期间也不唤醒（v2.2 修）
+
+上面四条修好后，「熄屏能连上」了，但**真正连进来仍然失败**：
+输完密码 → 黑屏一会 → 鼠标指针不变色 → 断开。日志连发 20 次
+`the display is not ready for capture yet`，全程没有一条 wake 记录。
+
+两个新发现，都是「判据写错了」：
+
+**（1）`CGDisplayIsActive()` 对不存在的 display ID 也返回 `true`**
+
+本机实测（macOS 27 / Mac mini M6）：
+
+| display ID | `IsActive` | `IsAsleep` | `PixelsWide` | `Bounds` |
+|---|---|---|---|---|
+| `2`（真实主屏） | true | false | 1920 | `{0,0,1920,1080}` |
+| `9999`（**不存在**） | **true** | true | 0 | `{0,0,0,0}` |
+| `26`（入睡瞬间的过渡 ID） | **true** | true | 0 | `{0,0,0,0}` |
+
+它回答的是「这个 ID 在 CG 记录里算不算 active 条目」，**不是**「这块屏亮着」。
+拿它当判据等于把 `wake_display()` 写成进门就 `return TRUE` —— 唤醒分支永远进不去。
+
+**修法**：判据换成「有没有像素」——`CGDisplayPixelsWide/High != 0` 且 `Bounds` 非空。
+
+**（2）重试循环只干等，从不叫醒屏幕**
+
+屏幕真睡时 `SCShareableContent` 返回 **0 块屏**（`pmset displaysleepnow` 后
+连续采样 20 次，每次间隔 350ms，恒为 0；而 `pixels` 仍报 1920x1080，
+只有幽灵 ID 才退化成 0）。`mac_capture_new()` 内部依赖这个列表，
+所以必然返回 NULL，**等多久都不会自己出现**。
+
+**修法**：重试循环里每 4 次（约 1.2 秒）补一次
+`IOPMAssertionDeclareUserActivity`，持续把屏真正点亮。
+
+实测 `IOPMAssertionDeclareUserActivity` 的效果：
+
+| 时间 | `asleep` | `SCcount` |
+|---|---|---|
+| 唤醒前 | 1 | **0** |
+| t=0.4s | 1 | **1** ← SC 先就绪 |
+| t=1.3s | 0 | 1 |
+
+注意 **SC 比 `asleep` 标志先就绪**（0.4s vs 1.3s）—— 判据必须看 SC / 像素，
+不能等 `asleep` 归零，否则白等 1 秒。
+
+**对照实验**（同机、同样先 `displaysleepnow`，只改「重试期间是否唤醒」）：
+
+| 重试期间 | 结果 |
+|---|---|
+| 只干等（v2.1） | ❌ 20 次全失败 —— 与用户日志完全一致 |
+| 每 4 次唤醒（v2.2） | ✅ **第 5 次、2.3 秒**成功 `startCapture` |
+
+**（3）抓屏失败不再踢掉客户端**
+
+原来 `client_connect()` 里：
+
+```c
+if (firstClient && !mac_shadow_ensure_capture(mac))
+    return FALSE;        // ← 这就是「黑屏一会然后退出」的直接原因
+```
+
+抓屏起不来只影响**第一帧何时到达**，不影响连接本身。现在失败也放行，
+并 `SetEvent(lostEvent)` 让子系统线程每秒重试；客户端先停在黑窗口里，
+但连接是活的，屏一亮画面就补上。
+
+真实熄屏 + 客户端连入的实测日志（v2.2）：
+
+```
+wake_display: the display is off (id 2 has no pixels): asking the system to wake it
+ensure_capture: capture started: a client is connected        ← 0.9 秒后
+```
+
 ---
 
 ## 分辨率自适应（以及它的物理上限）
 
 客户端连进来时，Mac 的显示器会切到与客户端匹配的分辨率，断开后自动还原。
+
+### 但不是「任何尺寸差都切」（v2.2）
+
+切分辨率是**物理动作** —— 面板要重新同步，屏幕必定黑 1~2 秒。
+而 `mode_for()` 选出来的往往是个「同一比例、稍微大一点」的模式：
+
+```
+mode_follow: display 2: 2048x1152 HiDPI for a 2240x1400 client (was 1920x1080 HiDPI)
+```
+
+客户端 2240x1400 是 1.6:1，选中的 2048x1152 是 16:9 —— 和当前的 1920x1080
+**比例完全一样**。画质没变好、黑边没减少，只是把逻辑高度抬了 72 点，
+代价是物理屏闪黑。
+
+**v2.2 的判据**：只有满足下面之一才切
+
+1. 新模式的比例**明显更贴合**客户端（偏离减少 ≥10%）
+2. 像素增益 ≥ **1.25×**（真的变清晰了）
+
+否则保持当前模式，客户端自己等比缩放。实测 2240x1400 客户端连入时日志：
+
+```
+keeping 1920x1080 for a 2240x1400 client (switching to 2048x1152 would only flicker the screen)
+```
+
+全程 `UI Looks like: 1920 x 1080` 不变，**物理屏不闪了**。
+
+> 想恢复「严格填满客户端窗口」的行为，把 `mac_shadow_mode_follow()` 里
+> `mac_shadow_resize_worthwhile()` 那段判断注释掉即可，代价是恢复闪屏。
 
 **之前这是个 bug**：代码里设的环境变量名写错了。
 
@@ -432,6 +532,10 @@ mac_shadow_displays_changed();                  // 判定「显示器变了」�
 
 客户端是 **2240×1400（16:10）**，而面板上**没有任何 16:10 模式** ——
 16:10 的画面怎么塞都会留边，除非裁掉内容或拉伸变形。
+
+> 这也正是 v2.2 那个「不为 16:9→16:9 白闪一次」判据的由来：
+> 既然面板上根本没有 16:10 模式，`mode_for()` 挑出的 2048x1152 仍然是 16:9，
+> 切过去黑边一点没少，纯亏一次物理闪屏。
 
 **能改善的做法**：
 
