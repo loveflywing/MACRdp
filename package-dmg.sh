@@ -51,6 +51,19 @@ mkdir -p "$EMBED/bin" "$EMBED/lib"
 cp "$FREERDP_SRC/bin/freerdp-shadow-cli" "$EMBED/bin/"
 chmod +x "$EMBED/bin/freerdp-shadow-cli"
 
+# winpr-hash 也一起内嵌。
+# 它用来生成 NLA 需要的 SAM 凭据文件。为什么不内嵌 sdl-freerdp/winpr-makecert：
+# 前者是客户端（用户有 mstsc，用不上），后者是造证书（不涉及用户操作）。
+# 但 winpr-hash 是**用户自己要动手跑**的 —— 没有它就没法从 PAM 切回 NLA，
+# 而 NLA 正是让 Windows 主动弹凭据框、把密码真正送到服务端的那条路。
+if [ -x "$FREERDP_SRC/bin/winpr-hash" ]; then
+	cp "$FREERDP_SRC/bin/winpr-hash" "$EMBED/bin/"
+	chmod +x "$EMBED/bin/winpr-hash"
+	echo "已内嵌 winpr-hash（生成 SAM 用）"
+else
+	echo "⚠️  缺少 winpr-hash，用户将无法自行生成 SAM"
+fi
+
 # 需要内嵌的 dylib 清单。
 # 名字必须用 **@rpath 里被引用的那个名字**，不能用带完整版本号的真实文件名 ——
 # otool 记录的是 `@rpath/libfreerdp3.3.dylib`，落盘就得叫这个。
@@ -102,6 +115,10 @@ EMBED_LIB_RPATH="@executable_path/../Resources/freerdp/lib"
 
 # 3a. 可执行文件：把 @rpath 解析到包内 lib 目录
 install_name_tool -add_rpath "$EMBED_LIB_RPATH" "$EMBED/bin/freerdp-shadow-cli" 2>/dev/null || true
+# winpr-hash 同样要指向内嵌目录，否则它只认开发机的 ~/Applications/freerdp/lib
+if [ -f "$EMBED/bin/winpr-hash" ]; then
+	install_name_tool -add_rpath "$EMBED_LIB_RPATH" "$EMBED/bin/winpr-hash" 2>/dev/null || true
+fi
 echo "  shadow-cli rpath → $EMBED_LIB_RPATH"
 
 # 3b. 每个 dylib：

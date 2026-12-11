@@ -129,38 +129,52 @@ Windows 弹这个提示时，**它几乎从来不是真的账号权限问题**�
 这句话是 RDP 协议里 `ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES` 的中文翻译，
 而本项目只有一处会发它 —— 服务器端认证没通过。
 
-按下面顺序查，一条命令就能定位：
+#### 最常见的原因：认证方式退化成了 PAM
+
+**这是「之前能连、现在突然连不上」的头号原因。**
+
+服务端的认证方式由「有没有 SAM 文件」决定，两种行为差别很大：
+
+| | 有 SAM（NLA） | 没 SAM（PAM） |
+|---|---|---|
+| 启动参数 | `/sec:nla /sam-file:...` | `/sec:tls` |
+| mstsc 行为 | **主动弹凭据框** | 拿当前 Windows 账户**静默登录** |
+| 密码是否送达 | ✅ 送到了 | ❌ 经常是空的 |
+| 结果 | 能连 | 报「没有授权此用户」 |
+
+**为什么 PAM 下密码会是空的**：`/sec:tls` 只启用 TLS、不开 NLA。
+这种组合下 mstsc 认为该走 NLA 认证，而服务端没开，于是它不弹框、
+直接拿当前 Windows 登录账户去试，密码字段留空。
+
+一条命令确认当前是哪种：
 
 ```bash
-grep "login attempt\|login refused" ~/Library/Logs/MacRDP.log | tail -3
+grep "认证方式" ~/Library/Logs/MacRDP.log | tail -1
 ```
 
-日志会直接告诉你三种情况之一：
+看到 `PAM` 就是它。**修复：生成 SAM 文件，切回 NLA。**
 
-| 日志内容 | 真实原因 | 怎么修 |
-|---|---|---|
-| `password=(empty)` | **密码没送到服务器** | 关掉 CredSSP，见下 |
-| `user=(empty)` | 用户名没送 | 在 mstsc 里显式填 Mac 的用户名 |
-| `login as 'xxx' refused` | 用户名不对 | 必须是 Mac 的用户名，**不能带域名或邮箱** |
+App 内置了 `winpr-hash`，在终端跑（把 `你的密码` 换成 Mac 登录密码）：
 
-#### 最常见：CredSSP 把密码吃掉了
-
-`.rdp` 文件里如果有 `enablecredsspsupport:i:1`，Windows 会走 CredSSP（NLA）协商。
-而本项目服务器端 **NLA 是关闭的**（用 PAM 直连），协商降级的过程会丢掉密码字段。
-服务器收到空密码 → 报「没有授权此用户进行远程登录」。
-
-**改 `.rdp` 文件，把这一行设成 0：**
-
-```
-enablecredsspsupport:i:0
+```bash
+mkdir -p ~/Library/Application\ Support/MacRDP/sam
+/Applications/MacRDP.app/Contents/Resources/freerdp/bin/winpr-hash \
+  -u "$(whoami)" -p '你的密码' -f sam -v 1 \
+  > ~/Library/Application\ Support/MacRDP/sam/SAM
+chmod 600 ~/Library/Application\ Support/MacRDP/sam/SAM
 ```
 
-仓库里的 `win/MacRDP.rdp` 已经是 `i:0`。
+然后**重启服务**（App 里点停止再启动），日志里应变成：
 
-> 为什么不用 NLA：NLA 需要 SAM 凭据文件（里面是密码的 NTLM 哈希，等同于明文）。
-> 本项目刻意不落地任何凭据，用 PAM 直通校验真实密码 —— 代价就是要关掉 CredSSP。
+```
+认证方式：NLA（校验 sam/SAM 中的凭据）
+```
 
-#### 用户名必须是 Mac 的短用户名，且精确匹配
+> ⚠️ **SAM 文件里是密码的 NTLM 哈希，等同于明文密码。**
+> 权限必须 600，绝不能提交到仓库（`.gitignore` 已排除）。
+> 想彻底不落凭据，就用 PAM 模式，但要接受 mstsc 可能不弹框这个行为。
+
+#### 其他可能：用户名不对
 
 ```
 ✓ longjing
@@ -171,14 +185,28 @@ enablecredsspsupport:i:0
 ✗ 你的邮箱                               （Apple ID 不是登录名）
 ```
 
-不确定的话，在 Mac 终端跑 `whoami` 或 `id -un`，输出的那个就是。
+在 Mac 终端跑 `whoami`，输出的那个就是。
 
-#### 排查时先看这个时间差
+#### 看日志一眼定位
 
-`服务器端日志的时间差` 能区分两类问题：
+```bash
+grep "auth debug\|login refused" ~/Library/Logs/MacRDP.log | tail -3
+```
 
-- **几秒内就失败**（≤2 秒）→ 用户名不匹配，代码在 PAM 之前就拦掉了
-- **7 秒左右才失败** → 密码到了 PAM，但校验没过（或密码是空的）
+新版会打出完整的协商状态：
+
+```
+[auth debug] user=longjing password=(EMPTY) security: RDP=0 TLS=1 NLA=0
+```
+
+重点看两个字段：
+
+| 字段 | 说明 |
+|---|---|
+| `password=(EMPTY)` | 密码没送到 → 就是上面说的 NLA/PAM 问题 |
+| `NLA=0` | 服务端没开 NLA → mstsc 不会弹凭据框 |
+
+正常应该看到 `password=(set)` 和 `NLA=1`。
 
 ---
 
