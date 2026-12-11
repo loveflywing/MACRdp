@@ -1,5 +1,5 @@
---- mac_shadow.c.orig
-+++ mac_shadow.c
+--- server/shadow/Mac/mac_shadow.c
++++ server/shadow/Mac/mac_shadow.c
 @@ -17,8 +17,10 @@
   * limitations under the License.
   */
@@ -39,7 +39,7 @@
  /* how often to look for the display again after the stream ended */
  #define MAC_SHADOW_RESTART_MS 1000
  /* how often to look at the displays: a reconfiguration callback only reaches a
-@@ -73,6 +96,12 @@
+@@ -73,6 +96,15 @@
  /* how long a client that connects waits for the display to take its size, so that
   * it starts with that size instead of being resized right after */
  #define MAC_SHADOW_RESIZE_WAIT_MS 3000
@@ -49,10 +49,13 @@
 +#define MAC_SHADOW_RESIZE_TOLERANCE 0.10
 +/* 新模式的像素数要比当前多这么多，才值得为它切一次屏 */
 +#define MAC_SHADOW_RESIZE_GAIN 1.25
++/* 一张 surface 最多这么多像素。客户端要得再大也不给：
++ * 缓冲区是 width*height*4 字节，65535x65535 能一次吃掉 17 GB。 */
++#define MAC_SHADOW_MAX_SURFACE_PIXELS (16ull * 1024 * 1024)
  
  /* messages to the subsystem thread: a client size (wParam x lParam, the request
   * number as context), and the display back to its own mode */
-@@ -161,16 +190,56 @@
+@@ -161,16 +193,56 @@
  	CGDirectDisplayID active[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
  	uint32_t count = 0;
  
@@ -111,7 +114,7 @@
  		minX = MIN(minX, rect.origin.x);
  		minY = MIN(minY, rect.origin.y);
  	}
-@@ -178,7 +247,17 @@
+@@ -178,7 +250,17 @@
  	const CGDirectDisplayID mainDisplay = CGMainDisplayID();
  	for (uint32_t x = 0; x < count; x++)
  	{
@@ -130,7 +133,42 @@
  		MONITOR_DEF* monitor = &monitors[x];
  		monitor->left = (INT32)(rect.origin.x - minX);
  		monitor->top = (INT32)(rect.origin.y - minY);
-@@ -543,13 +622,49 @@
+@@ -315,13 +397,30 @@
+ 	return mac_shadow_post(event);
+ }
+ 
++/* surface 坐标（客户端发来的鼠标位置）→ 显示器的全局点坐标。
++ *
++ * 本项目补丁（v2.3）：surface 上不是每个像素都有画面 —— 比例不同时，
++ * 画面等比缩放居中，四周（或上下）留黑边。所以先减掉黑边偏移、再按
++ * **画面区域**的比例换算，而不是按整个 surface。黑边里的点会落到
++ * 显示器边缘之外，这里夹回 bounds 内，否则 CGEvent 会点到屏幕外面去。
++ *
++ * 尺寸正好等于某个显示模式时，contentLeft/Top 为 0、contentWidth/Height
++ * 等于 surface 尺寸，公式退化成原来的行为。 */
+ static CGPoint mac_shadow_point(const macShadowSubsystem* mac, UINT16 x, UINT16 y)
+ {
+-	const CGFloat scaleX = mac->bounds.size.width / (CGFloat)mac->width;
+-	const CGFloat scaleY = mac->bounds.size.height / (CGFloat)mac->height;
++	const CGFloat cw = (CGFloat)MAX(mac->contentWidth, (UINT32)1);
++	const CGFloat ch = (CGFloat)MAX(mac->contentHeight, (UINT32)1);
++	const CGFloat scaleX = mac->bounds.size.width / cw;
++	const CGFloat scaleY = mac->bounds.size.height / ch;
+ 
+-	return CGPointMake(mac->bounds.origin.x + (CGFloat)x * scaleX,
+-	                   mac->bounds.origin.y + (CGFloat)y * scaleY);
++	CGFloat px = mac->bounds.origin.x + ((CGFloat)x - (CGFloat)mac->contentLeft) * scaleX;
++	CGFloat py = mac->bounds.origin.y + ((CGFloat)y - (CGFloat)mac->contentTop) * scaleY;
++
++	px = MIN(MAX(px, mac->bounds.origin.x),
++	         mac->bounds.origin.x + MAX(mac->bounds.size.width - 1.0, 0.0));
++	py = MIN(MAX(py, mac->bounds.origin.y),
++	         mac->bounds.origin.y + MAX(mac->bounds.size.height - 1.0, 0.0));
++	return CGPointMake(px, py);
+ }
+ 
+ static BOOL mac_shadow_mouse_event(macShadowSubsystem* mac, CGEventType type, CGPoint point,
+@@ -543,13 +642,49 @@
                                         WINPR_ATTR_UNUSED rdpShadowClient* client, const char* user,
                                         WINPR_ATTR_UNUSED const char* domain, const char* password)
  {
@@ -158,18 +196,18 @@
 +	if (!user || !user[0])
 +	{
 +		WLog_ERR(TAG, "login refused: the client sent no user name");
- 		return -1;
++		return -1;
 +	}
- 
++
 +	if (!password || !password[0])
 +	{
 +		WLog_ERR(TAG, "login refused: no password for '%s'. "
 +		              "On Windows, turn off 'CredSSP' in the .rdp file "
 +		              "(enablecredsspsupport:i:0) or type the password again",
 +		         user);
-+		return -1;
+ 		return -1;
 +	}
-+
+ 
  	const struct passwd* owner = getpwuid(getuid());
  	if (!owner || !owner->pw_name || (strcmp(owner->pw_name, user) != 0))
  	{
@@ -182,87 +220,429 @@
  		         (owner && owner->pw_name) ? owner->pw_name : "?");
  		return -1;
  	}
-@@ -620,6 +735,10 @@
+@@ -619,6 +754,10 @@
+ {
  	macShadowSubsystem* mac = (macShadowSubsystem*)context;
  	WINPR_ASSERT(mac);
- 
++
 +	/* 本项目补丁：流已自行结束，标记同步一下，
 +	 * 否则 ensure_capture 会以为还在跑而不再重启。 */
 +	mac->captureRunning = FALSE;
-+
+ 
  	/* the subsystem thread makes a new stream once the display is back */
  	(void)SetEvent(mac->lostEvent);
+@@ -921,11 +1060,15 @@
+ 	const CGPoint where = CGEventGetLocation(event);
+ 	CFRelease(event);
+ 
+-	/* from global points to the surface, as mac_shadow_point the other way */
+-	const CGFloat x =
+-	    (where.x - mac->bounds.origin.x) * (CGFloat)mac->width / mac->bounds.size.width;
+-	const CGFloat y =
+-	    (where.y - mac->bounds.origin.y) * (CGFloat)mac->height / mac->bounds.size.height;
++	/* from global points to the surface, as mac_shadow_point the other way:
++	 * 先算出在画面区域里的相对位置，再加上黑边偏移 —— 画面等比缩放居中，
++	 * 黑边那块没有画面，光标永远不会落在那里 */
++	const CGFloat cw = (CGFloat)MAX(mac->contentWidth, (UINT32)1);
++	const CGFloat ch = (CGFloat)MAX(mac->contentHeight, (UINT32)1);
++	const CGFloat x = (CGFloat)mac->contentLeft +
++	                  (where.x - mac->bounds.origin.x) * cw / MAX(mac->bounds.size.width, 1.0);
++	const CGFloat y = (CGFloat)mac->contentTop +
++	                  (where.y - mac->bounds.origin.y) * ch / MAX(mac->bounds.size.height, 1.0);
+ 	const UINT32 xPos = (UINT32)MIN(MAX(x, 0.0), (CGFloat)mac->width - 1.0);
+ 	const UINT32 yPos = (UINT32)MIN(MAX(y, 0.0), (CGFloat)mac->height - 1.0);
+ 	if ((xPos == mac->common.pointerX) && (yPos == mac->common.pointerY))
+@@ -996,217 +1139,216 @@
+ 
+ static void mac_shadow_check_displays(macShadowSubsystem* mac, UINT64 now, BOOL* lost);
+ 
+-static BOOL mac_shadow_mode_hidpi(CGDisplayModeRef mode)
++/* 客户端要的尺寸能不能安全地铺一张 surface。
++ * 缓冲区是 width*height*4 字节：65535x65535 能一次吃掉 17 GB，
++ * 而这个数字是客户端给的，不能直接信。 */
++static BOOL mac_shadow_size_allowed(UINT32 width, UINT32 height)
+ {
+-	return CGDisplayModeGetPixelWidth(mode) > CGDisplayModeGetWidth(mode);
++	if ((width < 1) || (height < 1))
++		return FALSE;
++	if ((width > UINT16_MAX) || (height > UINT16_MAX))
++		return FALSE;
++	return ((UINT64)width * (UINT64)height) <= MAC_SHADOW_MAX_SURFACE_PIXELS;
  }
-@@ -1100,6 +1219,47 @@
- 		return FALSE;
- 	}
- 	return CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) == kCGErrorSuccess;
+ 
+-static BOOL mac_shadow_mode_equal(CGDisplayModeRef a, CGDisplayModeRef b)
++/* 算出「画面放在 surface 的哪一块」。
++ *
++ * 显示器是 bounds 那么大（点），surface 是 width x height（像素）。两者比例不同时，
++ * 画面必须等比缩放：**长边贴满，短边留黑边**，绝不能拉伸变形（拉伸会让圆形变椭圆、
++ * 文字变形，比黑边难受得多）。
++ *
++ * 取 min(scaleX, scaleY) 正好是这个语义：
++ *   16:9 的屏(1920x1080) → 16:10 的窗口(2240x1400)：scaleX=1.167, scaleY=1.296
++ *   取 1.167 → 画面 2240x1260，上下各留 70px 黑边（实测与 ScreenCaptureKit
++ *   自己算的一模一样）。
++ * 实测黑边是纯黑、脏矩形也按这个输出坐标系给出，所以增量拷贝不用另外换算。 */
++static void mac_shadow_layout_content(macShadowSubsystem* mac, UINT32 width, UINT32 height)
+ {
+-	if (!a || !b)
+-		return FALSE;
+-	return (CGDisplayModeGetIODisplayModeID(a) == CGDisplayModeGetIODisplayModeID(b)) &&
+-	       (CGDisplayModeGetWidth(a) == CGDisplayModeGetWidth(b)) &&
+-	       (CGDisplayModeGetHeight(a) == CGDisplayModeGetHeight(b)) &&
+-	       (CGDisplayModeGetPixelWidth(a) == CGDisplayModeGetPixelWidth(b)) &&
+-	       (CGDisplayModeGetPixelHeight(a) == CGDisplayModeGetPixelHeight(b));
+-}
++	WINPR_ASSERT(mac);
++
++	const CGFloat sw = MAX(mac->bounds.size.width, 1.0);
++	const CGFloat sh = MAX(mac->bounds.size.height, 1.0);
++
++	const double scaleX = (double)width / (double)sw;
++	const double scaleY = (double)height / (double)sh;
++	const double scale = MIN(scaleX, scaleY);
+ 
+-/* Whether mode a suits a client of width x height points better than mode b: the
+- * same size, else the largest that fits in it, else the smallest; then HiDPI (drawn
+- * at twice the size and captured in points, so text stays smooth); then the refresh
+- * rate the display has now */
+-static BOOL mac_shadow_mode_better(CGDisplayModeRef a, CGDisplayModeRef b, UINT32 width,
+-                                   UINT32 height, double refresh)
+-{
+-	if (!b)
+-		return TRUE;
++	UINT32 cw = (UINT32)lround((double)sw * scale);
++	UINT32 ch = (UINT32)lround((double)sh * scale);
++	if (cw < 1)
++		cw = 1;
++	if (ch < 1)
++		ch = 1;
++	if (cw > width)
++		cw = width;
++	if (ch > height)
++		ch = height;
+ 
+-	const size_t aw = CGDisplayModeGetWidth(a);
+-	const size_t ah = CGDisplayModeGetHeight(a);
+-	const size_t bw = CGDisplayModeGetWidth(b);
+-	const size_t bh = CGDisplayModeGetHeight(b);
++	mac->contentWidth = cw;
++	mac->contentHeight = ch;
++	mac->contentLeft = (width - cw) / 2;
++	mac->contentTop = (height - ch) / 2;
 +}
-+
-+/* 这次切分辨率到底值不值？
-+ *
-+ * 切模式是**物理动作**：面板要重新同步，屏幕必定黑 1~2 秒
-+ * （本机实测 1920x1080 → 2048x1152 → 断开再切回，每次连都闪两下）。
-+ *
-+ * 而 mac_shadow_mode_for() 选出来的往往是个「同一比例、稍微大一点」的模式：
-+ * 客户端 2240x1400（1.6:1）连上来，它选 2048x1152（16:9）—— 比例和当前
-+ * 的 1920x1080 **一模一样**，画质没变好、黑边也没减少，纯粹白闪一次。
-+ *
-+ * 所以判据不是「尺寸差多少」，而是：
-+ *   1. 新模式的比例是否**明显更贴合**客户端？是 → 值得切。
-+ *   2. 否则只看增益：像素数要多出 GAIN 倍才值得切（真变清晰了）。
-+ *   3. 都不满足 → 保持当前模式，客户端自己等比缩放一下。 */
-+static BOOL mac_shadow_resize_worthwhile(size_t curW, size_t curH, size_t newW, size_t newH,
-+                                        UINT32 clientW, UINT32 clientH)
-+{
-+	if ((curW == 0) || (curH == 0) || (newW == 0) || (newH == 0) || (clientW == 0) ||
-+	    (clientH == 0))
-+		return TRUE; /* 说不清就按原行为切，别改变上游语义 */
-+
-+	const double clientAspect = (double)clientW / (double)clientH;
-+	const double curAspect = (double)curW / (double)curH;
-+	const double newAspect = (double)newW / (double)newH;
-+
-+	/* 用对数比衡量「比例偏离客户端多少」，对放大缩小是对称的 */
-+	const double curDev = fabs(log(curAspect / clientAspect));
-+	const double newDev = fabs(log(newAspect / clientAspect));
-+
-+	/* 1. 比例明显更贴合（偏离少 10% 以上）：切 */
-+	if (newDev < (curDev * (1.0 - MAC_SHADOW_RESIZE_TOLERANCE)))
-+		return TRUE;
-+
-+	/* 2. 比例一样，但像素明显更多（真变清晰）：切 */
-+	const double gain = ((double)newW * (double)newH) / ((double)curW * (double)curH);
-+	if (gain >= MAC_SHADOW_RESIZE_GAIN)
-+		return TRUE;
-+
-+	/* 3. 剩下的都是「同一比例稍微大一点」，不值得黑一下屏 */
-+	return FALSE;
- }
  
- /* Subsystem thread: the display shared takes the mode that suits a client of
-@@ -1125,6 +1285,20 @@
- 		goto out;
+-	const BOOL aExact = (aw == width) && (ah == height);
+-	const BOOL bExact = (bw == width) && (bh == height);
+-	if (aExact != bExact)
+-		return aExact;
++/* 重建抓屏流（定义在后面）。surface 尺寸或画面位置变了都得重建：
++ * 流的输出尺寸是建流时定死的，不重建就会一直按老尺寸出帧，
++ * 而那些帧会被 mac_shadow_send_frame() 因尺寸不符静默丢掉（表现为黑屏）。 */
++WINPR_ATTR_NODISCARD
++static BOOL mac_shadow_capture_restart(macShadowSubsystem* mac);
+ 
+-	const BOOL aFits = (aw <= width) && (ah <= height);
+-	const BOOL bFits = (bw <= width) && (bh <= height);
+-	if (aFits != bFits)
+-		return aFits;
+-
+-	const size_t aArea = aw * ah;
+-	const size_t bArea = bw * bh;
+-	if (aArea != bArea)
+-		return aFits ? (aArea > bArea) : (aArea < bArea);
+-
+-	const BOOL aHiDPI = mac_shadow_mode_hidpi(a);
+-	const BOOL bHiDPI = mac_shadow_mode_hidpi(b);
+-	if (aHiDPI != bHiDPI)
+-		return aHiDPI;
+-
+-	const BOOL aRefresh = fabs(CGDisplayModeGetRefreshRate(a) - refresh) < 0.5;
+-	const BOOL bRefresh = fabs(CGDisplayModeGetRefreshRate(b) - refresh) < 0.5;
+-	return aRefresh && !bRefresh;
+-}
+-
+-/* the display's mode for a client of width x height points, retained; nullptr when
+- * the display has no mode for a desktop */
+-static CGDisplayModeRef mac_shadow_mode_for(CGDirectDisplayID display, UINT32 width, UINT32 height,
+-                                            CGDisplayModeRef current)
++/* 让 surface（和抓屏输出）变成 width x height，画面按 mac_shadow_layout_content
++ * 等比缩放居中，多出来的地方由 ScreenCaptureKit 补黑。
++ *
++ * lost 为 nullptr 时只改 surface，不动抓屏（调用方自己安排）。
++ * 返回 FALSE 只在 surface 没能重建时：尺寸没变化、或者不允许的尺寸，都算成功。 */
++WINPR_ATTR_NODISCARD
++static BOOL mac_shadow_set_surface_size(macShadowSubsystem* mac, UINT32 width, UINT32 height,
++                                        BOOL* lost)
+ {
+-	/* without this option the HiDPI modes are left out */
+-	const void* keys[] = { kCGDisplayShowDuplicateLowResolutionModes };
+-	const void* values[] = { kCFBooleanTrue };
+-	CFDictionaryRef options =
+-	    CFDictionaryCreate(kCFAllocatorDefault, keys, values, ARRAYSIZE(keys),
+-	                       &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+-	CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, options);
+-	if (options)
+-		CFRelease(options);
+-	if (!modes)
+-		return nullptr;
++	WINPR_ASSERT(mac);
+ 
+-	const double refresh = current ? CGDisplayModeGetRefreshRate(current) : 0.0;
+-	CGDisplayModeRef best = nullptr;
+-	for (CFIndex x = 0; x < CFArrayGetCount(modes); x++)
++	if (!mac_shadow_size_allowed(width, height))
+ 	{
+-		CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, x);
+-		if (!CGDisplayModeIsUsableForDesktopGUI(mode))
+-			continue;
+-		if (mac_shadow_mode_better(mode, best, width, height, refresh))
+-			best = mode;
++		WLog_WARN(TAG, "%" PRIu32 "x%" PRIu32 " is not a size to share: keeping %" PRIu32
++		               "x%" PRIu32,
++		          width, height, mac->width, mac->height);
++		return TRUE;
  	}
  
-+	/* 本项目补丁：不值得就别切，别为「同一比例稍微大一点」把物理屏切黑一下 */
-+	if (!mac_shadow_resize_worthwhile(CGDisplayModeGetWidth(current),
-+	                                  CGDisplayModeGetHeight(current),
-+	                                  CGDisplayModeGetWidth(mode),
-+	                                  CGDisplayModeGetHeight(mode), width, height))
-+	{
-+		WLog_INFO(TAG,
-+		          "display %" PRIu32 ": keeping %zux%zu for a %" PRIu32 "x%" PRIu32
-+		          " client (switching to %zux%zu would only flicker the screen)",
-+		          display, CGDisplayModeGetWidth(current), CGDisplayModeGetHeight(current), width,
-+		          height, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode));
-+		goto out;
-+	}
+-	if (best)
+-		CGDisplayModeRetain(best);
+-	CFRelease(modes);
+-	return best;
+-}
++	const CGRect before = mac->config.destination;
++	const UINT32 oldW = mac->width;
++	const UINT32 oldH = mac->height;
+ 
+-/* The mode is set for this process only: the system sets the display's own mode
+- * again when the process ends, also when it crashes or is killed */
+-static BOOL mac_shadow_mode_set(CGDirectDisplayID display, CGDisplayModeRef mode)
+-{
+-	CGDisplayConfigRef config = nullptr;
+-	if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess)
+-		return FALSE;
++	mac_shadow_layout_content(mac, width, height);
+ 
+-	if (CGConfigureDisplayWithDisplayMode(config, display, mode, nullptr) != kCGErrorSuccess)
++	const BOOL sizeSame = (oldW == width) && (oldH == height);
++	const BOOL layoutSame = (mac->config.width == width) && (mac->config.height == height) &&
++	                        CGRectEqualToRect(before, mac->config.destination);
++	if (sizeSame && layoutSame)
++		return TRUE;
 +
- 	/* the display's own mode is the one it had before the first client changed it */
- 	if (mac->originalMode && (mac->originalDisplay != display))
++	mac->width = width;
++	mac->height = height;
++	mac->config.width = width;
++	mac->config.height = height;
++	mac->config.destination =
++	    CGRectMake((CGFloat)mac->contentLeft, (CGFloat)mac->contentTop,
++	               (CGFloat)mac->contentWidth, (CGFloat)mac->contentHeight);
++
++	/* 这行日志是排「黑边对不对」的唯一依据：内容区就是画面真正占的地方，
++	 * 它两侧（或上下）剩下的就是黑边。客户端报「还有一圈黑边」时先看这里。 */
++	WLog_INFO(TAG, "surface %" PRIu32 "x%" PRIu32 ", picture %" PRIu32 "x%" PRIu32
++	               " at (%" PRIu32 ",%" PRIu32 "): %" PRIu32 "px borders",
++	          width, height, mac->contentWidth, mac->contentHeight, mac->contentLeft,
++	          mac->contentTop, mac->contentTop > 0 ? mac->contentTop * 2 : mac->contentLeft * 2);
++
++	if (sizeSame)
  	{
-@@ -1237,25 +1411,46 @@
+-		(void)CGCancelDisplayConfiguration(config);
+-		return FALSE;
++		/* surface 尺寸没变，只是画面位置变了：surface 不用重建，
++		 * 但抓屏流是按旧 destinationRect 建的，得重建才会按新位置输出。 */
++		if (lost && mac->capture && mac->captureRunning)
++			*lost = !mac_shadow_capture_restart(mac);
++		return TRUE;
+ 	}
+-	return CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) == kCGErrorSuccess;
++
++	/* shadow_screen_resize() 读的是 monitors[selectedMonitor]，所以先把那一项
++	 * 改成客户端要的矩形，surface 才会跟着变成这个尺寸。 */
++	WINPR_ASSERT(mac->common.selectedMonitor < ARRAYSIZE(mac->common.monitors));
++	MONITOR_DEF* monitor = &mac->common.monitors[mac->common.selectedMonitor];
++	monitor->left = 0;
++	monitor->top = 0;
++	monitor->right = (INT32)width - 1;
++	monitor->bottom = (INT32)height - 1;
++	monitor->flags = 1;
++
++	WINPR_ASSERT(mac->common.server);
++	WINPR_ASSERT(mac->common.server->screen);
++	const BOOL resized = shadow_screen_resize(mac->common.server->screen);
++
++	/* 抓屏流的输出尺寸是建流时定死的：surface 变了它还在按老尺寸出帧，
++	 * 而那些帧会在 mac_shadow_send_frame() 里因尺寸不符被静默丢掉 ——
++	 * 表现就是「连上了但一直黑屏」。所以这里必须重建。
++	 * 只在本来就在抓的时候重建：没有客户端时不该把录屏拉起来。 */
++	if (lost && mac->capture && mac->captureRunning)
++		*lost = !mac_shadow_capture_restart(mac);
++
++	return resized;
+ }
+ 
+-/* Subsystem thread: the display shared takes the mode that suits a client of
+- * width x height points, and the surface and the clients its size */
+-static void mac_shadow_mode_follow(macShadowSubsystem* mac, UINT32 width, UINT32 height, BOOL* lost)
++/* 客户端要的尺寸，没有客户端提过就用显示器自己的（点 → 像素 1:1） */
++static void mac_shadow_wanted_size(const macShadowSubsystem* mac, UINT32* width, UINT32* height)
+ {
+ 	WINPR_ASSERT(mac);
++	WINPR_ASSERT(width);
++	WINPR_ASSERT(height);
+ 
+-	const CGDirectDisplayID display = mac->display;
+-	CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+-	CGDisplayModeRef mode = mac_shadow_mode_for(display, width, height, current);
+-	if (!current || !mode)
++	if ((mac->clientWidth >= 1) && (mac->clientHeight >= 1))
+ 	{
+-		WLog_WARN(TAG, "display %" PRIu32 ": no mode for a %" PRIu32 "x%" PRIu32 " client", display,
+-		          width, height);
+-		goto out;
++		*width = mac->clientWidth;
++		*height = mac->clientHeight;
++		return;
+ 	}
+ 
+-	if (mac_shadow_mode_equal(mode, current))
+-	{
+-		WLog_DBG(TAG, "display %" PRIu32 ": %zux%zu already suits a %" PRIu32 "x%" PRIu32 " client",
+-		         display, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode), width, height);
+-		goto out;
+-	}
++	const UINT32 w = (UINT32)lround(MAX(mac->bounds.size.width, 1.0));
++	const UINT32 h = (UINT32)lround(MAX(mac->bounds.size.height, 1.0));
++	*width = MAX(w, (UINT32)1);
++	*height = MAX(h, (UINT32)1);
++}
+ 
+-	/* the display's own mode is the one it had before the first client changed it */
+-	if (mac->originalMode && (mac->originalDisplay != display))
+-	{
+-		CGDisplayModeRelease(mac->originalMode);
+-		mac->originalMode = nullptr;
+-	}
+-	if (!mac->originalMode)
+-	{
+-		mac->originalMode = CGDisplayModeRetain(current);
+-		mac->originalDisplay = display;
+-	}
++/* Subsystem thread: the surface takes the size the client asks for.
++ *
++ * 本项目补丁（v2.3）：**不再切显示器的物理模式**。
++ *
++ * 原来是「客户端多大，就把显示器切到最接近的模式」：客户端 2240x1400(16:10)
++ * 会切到 2048x1152(16:9) —— 比例根本没变，还是配不上，而切模式本身是物理动作，
++ * Mac 自己的屏必定黑一下（实测每次连接闪两下）。更根本的是：
++ * 本机面板只有 16:9 / 4:3 / 5:4 三族模式（实测枚举 291 个 16:9、63 个 4:3，
++ * 没有一个 16:10），所以「切模式配客户端比例」这件事永远做不到。
++ *
++ * 而 ScreenCaptureKit 能把画面**等比缩放**后再输出（实测：16:9 的屏抓成
++ * 2240x1400，得到 2240x1260 的画面居中、上下各 70px 纯黑）。所以改成：
++ * 显示器模式一律不动，只把 surface 改成客户端要的尺寸，缩放交给抓屏那层。
++ * 好处是 Mac 屏幕不再闪、客户端也不再四周一圈黑边。 */
++static void mac_shadow_mode_follow(macShadowSubsystem* mac, UINT32 width, UINT32 height, BOOL* lost)
++{
++	WINPR_ASSERT(mac);
+ 
+-	if (!mac_shadow_mode_set(display, mode))
+-	{
+-		WLog_WARN(
+-		    TAG,
+-		    "display %" PRIu32 ": cannot switch to %zux%zu for a %" PRIu32 "x%" PRIu32 " client",
+-		    display, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode), width, height);
+-		goto out;
+-	}
++	mac->clientWidth = width;
++	mac->clientHeight = height;
++	WLog_INFO(TAG, "a client wants %" PRIu32 "x%" PRIu32 ": the picture is scaled to fit, the "
++	               "display keeps its own mode",
++	          width, height);
+ 
+-	WLog_INFO(
+-	    TAG, "display %" PRIu32 ": %zux%zu%s for a %" PRIu32 "x%" PRIu32 " client (was %zux%zu%s)",
+-	    display, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode),
+-	    mac_shadow_mode_hidpi(mode) ? " HiDPI" : "", width, height, CGDisplayModeGetWidth(current),
+-	    CGDisplayModeGetHeight(current), mac_shadow_mode_hidpi(current) ? " HiDPI" : "");
++	(void)mac_shadow_set_surface_size(mac, width, height, lost);
+ 
+-	if (mac->clientMode)
+-		CGDisplayModeRelease(mac->clientMode);
+-	mac->clientMode = CGDisplayModeRetain(mode);
+-
+-	/* the surface and the clients follow now, not with the next look at the displays */
+-	mac->displaysChecked = 0;
+-	mac_shadow_check_displays(mac, GetTickCount64(), lost);
+-
+-out:
+-	if (mode)
+-		CGDisplayModeRelease(mode);
+-	if (current)
+-		CGDisplayModeRelease(current);
++	/* the clients get the whole screen again with the first frame */
++	mac_shadow_refresh(mac);
+ }
+ 
+-/* Subsystem thread, or after it ended: the display gets its own mode again, unless
+- * someone else changed the mode set for the clients. lost is nullptr when the
+- * subsystem is stopping and the surface need not follow. */
++/* Subsystem thread, or after it ended: the surface goes back to the display's own
++ * size when the last interactive client leaves.
++ *
++ * 本项目补丁（v2.3）：这里不再有「恢复显示器模式」的活要干 ——
++ * 显示器模式从头到尾没被改过（见 mac_shadow_mode_follow）。只有 surface
++ * 需要回到显示器本身的尺寸，否则最后一个客户端走了，服务还端着一块
++ * 2240x1400 的缓冲区。lost 为 nullptr 表示子系统正在停，surface 不用跟着变。 */
+ static void mac_shadow_mode_restore(macShadowSubsystem* mac, BOOL* lost)
+ {
+ 	WINPR_ASSERT(mac);
+ 
+-	if (!mac->originalMode)
++	mac->clientWidth = 0;
++	mac->clientHeight = 0;
++
++	if (!lost)
+ 		return;
+ 
+-	const CGDirectDisplayID display = mac->originalDisplay;
+-	CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+-	if (!current)
+-		WLog_DBG(TAG, "display %" PRIu32 " is gone: no mode to set again", display);
+-	else if (!mac_shadow_mode_equal(current, mac->clientMode))
+-		WLog_INFO(TAG, "display %" PRIu32 ": its mode was changed meanwhile: left at %zux%zu",
+-		          display, CGDisplayModeGetWidth(current), CGDisplayModeGetHeight(current));
+-	else if (!mac_shadow_mode_set(display, mac->originalMode))
+-		WLog_WARN(TAG, "display %" PRIu32 ": cannot switch back to %zux%zu", display,
+-		          CGDisplayModeGetWidth(mac->originalMode),
+-		          CGDisplayModeGetHeight(mac->originalMode));
+-	else
+-		WLog_INFO(TAG, "display %" PRIu32 ": back to %zux%zu%s", display,
+-		          CGDisplayModeGetWidth(mac->originalMode),
+-		          CGDisplayModeGetHeight(mac->originalMode),
+-		          mac_shadow_mode_hidpi(mac->originalMode) ? " HiDPI" : "");
++	UINT32 width = 0;
++	UINT32 height = 0;
++	mac_shadow_wanted_size(mac, &width, &height);
++	(void)mac_shadow_set_surface_size(mac, width, height, lost);
+ 
+-	if (current)
+-		CGDisplayModeRelease(current);
+-	CGDisplayModeRelease(mac->originalMode);
+-	mac->originalMode = nullptr;
+-	if (mac->clientMode)
+-		CGDisplayModeRelease(mac->clientMode);
+-	mac->clientMode = nullptr;
+-
+-	if (lost)
+-	{
+-		mac->displaysChecked = 0;
+-		mac_shadow_check_displays(mac, GetTickCount64(), lost);
+-	}
++	mac->displaysChecked = 0;
++	mac_shadow_check_displays(mac, GetTickCount64(), lost);
+ }
+ 
+ static void mac_shadow_subsystem_process_message(macShadowSubsystem* mac, wMessage* message,
+@@ -1237,25 +1379,46 @@
  		message->Free(message);
  }
  
@@ -319,20 +699,44 @@
  
  	/* the clients get the whole screen again with the first frame */
  	mac_shadow_refresh(mac);
-@@ -1322,6 +1517,8 @@
+@@ -1322,11 +1485,9 @@
  	mac_shadow_set_virtual_screen(subsystem, count);
  	mac->display = ids[selected];
  	mac->bounds = bounds[selected];
+-	mac->width = width;
+-	mac->height = height;
 +	mac->vendor = CGDisplayVendorNumber(ids[selected]);
 +	mac->model = CGDisplayModelNumber(ids[selected]);
- 	mac->width = width;
- 	mac->height = height;
  	mac->config.display = mac->display;
-@@ -1352,13 +1549,60 @@
- 	if (now < mac->displaysChecked + MAC_SHADOW_DISPLAYS_MS)
+-	mac->config.width = width;
+-	mac->config.height = height;
+ 
+ 	/* a frame of the old size is no use any more */
+ 	EnterCriticalSection(&mac->frameLock);
+@@ -1337,8 +1498,17 @@
+ 	LeaveCriticalSection(&mac->frameLock);
+ 	mac->sizeWarned = FALSE;
+ 
+-	if (!shadow_screen_resize(subsystem->server->screen))
+-		WLog_ERR(TAG, "the surface could not take the new size");
++	/* 本项目补丁（v2.3）：显示器的尺寸变了（合盖、插拔、改分辨率），
++	 * 但 surface 的尺寸不该跟着乱跳 —— 有客户端时就按客户端要的尺寸重新套用，
++	 * 画面在新的显示器比例下重新等比缩放。否则客户端会突然收到一个
++	 * 别的大小的桌面，窗口大小又得跟着变一次。 */
++	{
++		UINT32 wantW = 0;
++		UINT32 wantH = 0;
++		mac_shadow_wanted_size(mac, &wantW, &wantH);
++		if (!mac_shadow_set_surface_size(mac, wantW, wantH, lost))
++			WLog_ERR(TAG, "the surface could not take the new size");
++	}
+ 
+ 	/* tried again every second if this fails */
+ 	*lost = !mac_shadow_capture_restart(mac);
+@@ -1353,12 +1523,59 @@
  		return;
  	mac->displaysChecked = now;
-+
+ 
 +	/* 本项目补丁：这里原来是整个「熄屏连不上」的隐形主因。
 +	 *
 +	 * 上游写法：
@@ -357,7 +761,7 @@
 +	 *
 +	 * 所以这里改成：只用 Online 列表（和 numMonitors 同源）判断数量，
 +	 * 用物理标识 + 逻辑尺寸判断是不是同一块屏，且**显示器在睡眠时根本不查**。 */
- 
++
 +	/* 屏幕睡着的时候不做任何检测：这是正常待机，没有任何「变化」可言，
 +	 * 而所有基于 Active 的判断在这个状态下都是错的。
 +	 * 判据用 mac_shadow_display_ready（有像素才算醒）：CGDisplayIsActive
@@ -391,16 +795,34 @@
  	mac_shadow_displays_changed(mac, lost);
  }
  
-@@ -1500,6 +1744,8 @@
+@@ -1500,10 +1717,14 @@
  	const MONITOR_DEF* monitor = &subsystem->monitors[subsystem->selectedMonitor];
  	mac->display = ids[subsystem->selectedMonitor];
  	mac->bounds = bounds[subsystem->selectedMonitor];
 +	mac->vendor = CGDisplayVendorNumber(ids[subsystem->selectedMonitor]);
 +	mac->model = CGDisplayModelNumber(ids[subsystem->selectedMonitor]);
  	/* the surface has the size of the display in points: on a Retina display
- 	 * ScreenCaptureKit scales the picture down to it */
+-	 * ScreenCaptureKit scales the picture down to it */
++	 * ScreenCaptureKit scales the picture down to it. 一旦有客户端连上，
++	 * mac_shadow_set_surface_size() 会把它改成客户端要的尺寸。 */
  	mac->width = (UINT32)(monitor->right - monitor->left + 1);
-@@ -1552,7 +1798,7 @@
+ 	mac->height = (UINT32)(monitor->bottom - monitor->top + 1);
++	mac_shadow_layout_content(mac, mac->width, mac->height);
+ 
+ 	mac_shadow_set_virtual_screen(subsystem, count);
+ 
+@@ -1540,8 +1761,8 @@
+ 		{
+ 			/* a client can also ask for another size later (Display Control) */
+ 			subsystem->ClientResize = mac_shadow_client_resize;
+-			WLog_INFO(TAG, "the display takes the size of the client, and its own again when "
+-			               "the last one has left");
++			WLog_INFO(TAG, "a client's size is scaled to fit the picture; the display keeps "
++			               "its own mode");
+ 		}
+ 	}
+ 
+@@ -1552,7 +1773,7 @@
  	const macCaptureConfig config = { .display = mac->display,
  		                              .width = mac->width,
  		                              .height = mac->height,
@@ -409,7 +831,7 @@
  		                              /* the clients draw the cursor */
  		                              .showCursor = FALSE,
  		                              .audio = audio,
-@@ -1564,9 +1810,25 @@
+@@ -1564,9 +1785,25 @@
  		                              .context = mac };
  	mac->config = config;
  
@@ -436,7 +858,7 @@
  
  	/* without it the rest works: the clients simply get no clipboard channel */
  	mac->clipboard = mac_clipboard_new(subsystem->server);
-@@ -1700,13 +1962,321 @@
+@@ -1700,16 +1937,327 @@
  
  /* A connected client keeps the display awake: when it turns off there is
   * nothing left to capture. The first client also wakes it, if it slept. */
@@ -756,9 +1178,17 @@
 +	}
 +
  	/* the client is remembered, not only counted: mayInteract can change until it
- 	 * leaves, and the disconnect must undo exactly what is done here */
- 	if (mac->resize && client->mayInteract)
-@@ -1755,11 +2325,19 @@
+-	 * leaves, and the disconnect must undo exactly what is done here */
+-	if (mac->resize && client->mayInteract)
++	 * leaves, and the disconnect must undo exactly what is done here.
++	 *
++	 * 本项目补丁（v2.3）：这里不再受 mac->resize 开关控制。画面缩放是纯软件行为
++	 * （不动物理屏），没有理由关掉 —— 关掉的结果就是客户端四周一圈黑边。 */
++	if (client->mayInteract)
+ 	{
+ 		BOOL counted = FALSE;
+ 		EnterCriticalSection(&mac->clientLock);
+@@ -1755,17 +2303,28 @@
  	WINPR_ASSERT(client);
  
  	BOOL restore = FALSE;
@@ -779,9 +1209,22 @@
 +			}
 +		}
  	}
- 	if (mac->resize)
+-	if (mac->resize)
++	/* the size stays with the clients still there; the last one gives the surface the
++	 * display's own size back. Whether this one was counted is not told by
++	 * client->mayInteract: it can have been changed since it connected.
++	 *
++	 * 本项目补丁（v2.3）：不再受 mac->resize 控制，和 client_connect 对称。
++	 * 否则关了开关后 interactive 列表会残留，最后一个客户端走后 surface
++	 * 永远停在客户端尺寸上。 */
  	{
-@@ -1776,6 +2354,11 @@
+-		/* the size stays with the clients still there; the last one gives the display
+-		 * its own mode back. Whether this one was counted is not told by
+-		 * client->mayInteract: it can have been changed since it connected. */
+ 		if (mac->sizeClient == client)
+ 			mac->sizeClient = nullptr;
+ 		if (ArrayList_Contains(mac->interactive, client))
+@@ -1776,6 +2335,11 @@
  	}
  	LeaveCriticalSection(&mac->clientLock);
  
@@ -793,7 +1236,7 @@
  	if (restore && !MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_RESTORE_MODE,
  	                                  nullptr, nullptr))
  		WLog_WARN(TAG, "cannot ask for the display's own mode");
-@@ -1797,11 +2380,12 @@
+@@ -1797,11 +2361,12 @@
  		return -1;
  	}
  

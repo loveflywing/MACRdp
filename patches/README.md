@@ -1,6 +1,6 @@
 # FreeRDP shadow 补丁集
 
-针对 upstream **FreeRDP 3.34.2** 的 `server/shadow/Mac/` 目录，修四个互相独立的缺陷。
+针对 upstream **FreeRDP 3.34.2** 的 `server/shadow/Mac/` 目录，修七类互相独立的缺陷。
 三个补丁合起来才是完整改动，缺任何一个都会重现某类故障。
 
 ```bash
@@ -12,7 +12,7 @@ patch -p0 < 0003-mac-shadow-header.patch
 
 > 补丁以 **源码包原版** 为基准（`FreeRDP-3.34.2.tar.gz` 解出来的文件）。
 > 已验证：三个补丁在干净源码上 `patch -p0` 全部干净应用（无 fuzz），
-> 结果与工作版本**字节级一致**。
+> 结果与工作版本**字节级一致**（`cmp` 逐个比对 4 个文件，全部 OK）。
 
 ---
 
@@ -20,9 +20,9 @@ patch -p0 < 0003-mac-shadow-header.patch
 
 | 文件 | hunk | 改的是 | 负责修 |
 |---|---|---|---|
-| `0001-mac-shadow-full.patch` | 19 | `mac_shadow.c` | 按需抓屏 / 熄屏可连 / 唤醒显示器 / 抓屏重试期间持续唤醒 / 分辨率跟随但避免无效闪屏 / 抓屏失败不踢客户端 |
-| `0002-mac-capture-display-id.patch` | 4 | `mac_capture.m` | 显示器 ID 漂移兜底 / 失败日志降噪 |
-| `0003-mac-shadow-header.patch` | 2 | `mac_shadow.h` | 新增 `captureRunning`、`vendor`、`model` 字段 |
+| `0001-mac-shadow-full.patch` | 22 | `mac_shadow.c` | 按需抓屏 / 熄屏可连 / 唤醒显示器 / 抓屏重试 / **等比缩放补黑边（替代切模式）** / 抓屏失败不踢客户端 |
+| `0002-mac-capture-display-id.patch` | 9 | `mac_capture.m`、`mac_capture.h` | 显示器 ID 漂移兜底 / 失败日志降噪 / **`destinationRect` + 背景色（黑边）** |
+| `0003-mac-shadow-header.patch` | 2 | `mac_shadow.h` | 新增 `captureRunning` / `vendor` / `model` / **`contentWidth/Height/Left/Top`** / **`clientWidth/Height`** 字段 |
 
 ---
 
@@ -246,69 +246,205 @@ if (firstClient && !mac_shadow_ensure_capture(mac))
 
 ---
 
-# 缺陷六：每次连接，Mac 自己的屏幕黑一下
+# 缺陷六 & 七：屏幕比例对不上 —— 四周一圈黑边
+
+这两条是同一个诉求的两半，**必须一起改**：先证明「切显示模式」这条路走不通，
+再说清「服务端等比缩放」怎么做。
 
 ## 现象
 
-每次从 Windows 连上来，Mac 的物理屏都闪黑 1~2 秒；断开时再闪一次。
+Windows 笔记本是 16:10（客户区 2240×1400），Mac 是 16:9（1920×1080）。
+客户端窗口里，Mac 桌面的**四边都有一圈黑边**（上下左右各约 160px），
+画面还是 1920×1080 原样塞在中间，没有放大。
 
-## 根因：为「同一比例稍微大一点」切了分辨率
+用户要的是：**保持比例等比放大，长边贴满，只留一对黑边**。
+
+## 根因一：面板根本没有 16:10 模式
+
+`mode_for()` 的思路是「找一个和客户端比例一致、且更大的显示模式」。
+但本机面板枚举下来（`/tmp/aspect_probe.swift` 遍历 `CGDisplayCopyAllDisplayModes`）：
+
+| 宽高比 | 模式数 |
+|---|---|
+| 0.889 | 4 |
+| 1.250 | 3 |
+| 1.333 (4:3) | 63 |
+| **1.778 (16:9)** | **291** |
+| 1.600 (16:10) | **0** |
+
+**一个 16:10 都没有。** 所以对 2240×1400 这个 1.6:1 的客户端，
+`mode_for()` 只能退而求其次选个 16:9 的（2048×1152），
+结果就是「比例没配上、屏还黑了一下、黑边一个没少」。
+
+**结论：靠切显示模式永远配不上客户端比例。**
+
+## 根因二：`mstsc` 上客户端缩放不可靠
+
+也考虑过「不动服务端，让客户端自己缩放」：
+
+| 手段 | `mstsc` 全屏 | 结论 |
+|---|---|---|
+| Smart Sizing（智能调整大小） | **不生效** | ✗ |
+| Dynamic Resolution（动态分辨率） | 仅 Windows App 支持 | ✗ |
+
+服务端缩放才是唯一能保证所有客户端一致的路。
+
+## 改法：surface 按客户端尺寸，画面交给 ScreenCaptureKit 等比缩放
+
+不再动物理显示模式。改成分三层：
 
 ```
-[11:13:38] mode_follow: display 2: 2048x1152 HiDPI for a 2240x1400 client (was 1920x1080 HiDPI)
-[11:13:43] mode_restore: display 2: back to 1920x1080 HiDPI
+显示器 1920x1080 (16:9)
+        │  ① ScreenCaptureKit 等比缩放，放进 destinationRect
+        ▼
+surface 2240x1400 (16:10)          ← ② RDP 桌面尺寸 = 客户端尺寸
+        │      ┌──────────────┐
+        │      │  画面 2240x1260 │      ← ③ 上下各 70px 由 SCK 补黑
+        │      └──────────────┘
+        ▼
+客户端窗口 2240x1400               ← 长边贴满，只有上下有黑边
 ```
 
-客户端 2240x1400 是 **1.6:1**，`mode_for()` 却选了 2048x1152（**16:9**）——
-比例和当前的 1920x1080 **一模一样**。也就是说这次切换：
+关键在 `SCStreamConfiguration` 的两个属性：
 
-- 画质没变好（同比例）
-- 黑边没减少（同比例）
-- 只是把逻辑高度从 1080 抬到 1152
-- 代价是**物理屏黑一下**（面板重新同步是硬件行为，无法避免）
+```objc
+streamConfig.destinationRect = CGRectMake(left, top, contentWidth, contentHeight);
+streamConfig.backgroundColor = <不透明黑>;   // 填充区颜色
+```
 
-## 改法：只在该切的时候切
+### 布局算法：`min(scaleX, scaleY)` 正好就是「长边贴满」
 
 ```c
-static BOOL mac_shadow_resize_worthwhile(curW, curH, newW, newH, clientW, clientH)
+static void mac_shadow_layout_content(macShadowSubsystem* mac, UINT32 width, UINT32 height)
 {
-    /* 用对数比衡量比例偏离，对放大缩小对称 */
-    curDev = fabs(log((curW/curH) / (clientW/clientH)));
-    newDev = fabs(log((newW/newH) / (clientW/clientH)));
+    const double scaleX = (double)width  / bounds.size.width;
+    const double scaleY = (double)height / bounds.size.height;
+    const double scale  = MIN(scaleX, scaleY);      /* ← 取小的那个 */
 
-    if (newDev < curDev * 0.9)      return TRUE;  // 1. 比例明显更贴合 → 切
-    if (gain(new, cur) >= 1.25)     return TRUE;  // 2. 像素明显更多 → 切
-    return FALSE;                                  // 3. 否则别黑屏
+    mac->contentWidth  = lround(bounds.size.width  * scale);
+    mac->contentHeight = lround(bounds.size.height * scale);
+    mac->contentLeft   = (width  - mac->contentWidth)  / 2;   /* 居中 */
+    mac->contentTop    = (height - mac->contentHeight) / 2;
 }
 ```
 
-判据跑过的用例（`mac_shadow_resize_worthwhile` 单元验证）：
+为什么要 `MIN`：两个方向各自算出的缩放倍数，**小的那个才能保证画面不溢出**。
+既然不能溢出，那被它「用满」的那一维就贴边了，另一维自然留白。
+16:9 屏 → 16:10 窗口：scaleX=1.167 < scaleY=1.296，取 1.167 → 宽度贴满、上下留黑。
 
-| 当前 → 目标 | 客户端 | 判定 | 理由 |
-|---|---|---|---|
-| 1920x1080 → 2048x1152 | 2240x1400 | **跳过** | 同 16:9，比例无改善 |
-| 1920x1080 → 2560x1440 | 2560x1440 | 切 | 像素增益 1.78× |
-| 1920x1080 → 3840x2160 | 3840x2160 | 切 | 像素 4× |
-| 1920x1080 → 1600x1200 | 1024x768 | 切 | 16:9 → 4:3，明显贴合 |
-| 1920x1080 → 1680x1120 | 1500x1000 | 切 | 16:9 → 3:2，明显贴合 |
-| 1920x1080 → 1950x1100 | 2240x1400 | **跳过** | 增益仅 1.03× |
+### 三个必须知道的实测事实
 
-实测结果：客户端 2240x1400 连入，全程 `UI Looks like: 1920 x 1080` 不变，
-日志出现 `keeping 1920x1080 for a 2240x1400 client (switching to 2048x1152
-would only flicker the screen)`，**物理屏不闪了**。
+这三条都是探针跑出来的，不是推断：
 
-## 想要「填满整个客户端窗口」怎么办
+**(1) 脏矩形用的是输出坐标，不是源坐标**
 
-这次改动让「比例相同、只是略大」不再切屏。如果你确实想让 Mac 桌面尺寸严格
-等于客户端窗口（比如避免任何等比缩放），把客户端分辨率设成和 Mac 一致，
-或者显式关掉这个启发式：
+`/tmp/dirty_probe.swift`：源窗口放在 (300,200,240×160)，输出 2240×1400 时，
+脏区报 `(x=350 y=910 w=280 h=156)` —— 正是缩放后的位置。
 
-```c
-// mac_shadow.c: mac_shadow_mode_follow() 里，把这段判断注释掉
-if (!mac_shadow_resize_worthwhile(...)) { ... goto out; }
+**所以 `mac_shadow_send_frame()` 的增量拷贝逻辑一行都不用改。** 这是最大的风险点，已排除。
+
+**(2) `backgroundColor` 是 `assign` 语义，会 use-after-free**
+
+`SCStreamConfiguration.backgroundColor` 是 `unowned(unsafe)`：设进去不 retain，
+而 `SCStream` 初始化时才 `CGColorCreateCopy` 它。如果设完立刻 release：
+
+```
+EXC_BAD_ACCESS (SIGSEGV)
+  objc_retain
+  CGColorCreateCopy
+  -[SCStreamConfiguration copyWithZone:]
+  -[SCStream initWithFilter:configuration:delegate:]
+  mac_capture_new
 ```
 
-代价就是恢复「每连一次屏闪一下」。
+必须把引用存进 `struct mac_capture`，等流销毁后再 release：
+
+```c
+struct mac_capture {
+    ...
+    CGColorRef backgroundColor;   /* 活到流销毁 */
+};
+```
+
+**(3) 不设 `backgroundColor` 时填充区是透明黑 RGBA(0,0,0,a0)**
+
+surface 是 `PIXEL_FORMAT_BGRX32`（忽略 alpha），看着就是黑，
+但换个客户端做 alpha 混合就可能变成未定义颜色。**显式给不透明黑最稳。**
+
+### 抓屏流必须跟着 surface 重建
+
+这是另一个会踩的坑：抓屏流的输出尺寸是**建流时定死的**。
+surface 从 1920×1080 改成 2240×1400 后，流还在按老尺寸出帧，
+而那些帧会在 `mac_shadow_send_frame()` 的尺寸校验里被**静默丢弃** ——
+表现是「连上了，但一直黑屏」。
+
+所以 `mac_shadow_set_surface_size()` 在尺寸或布局变化、且本来就在抓屏时，
+必须 `mac_shadow_capture_restart()`：
+
+```c
+if (lost && mac->capture && mac->captureRunning)
+    *lost = !mac_shadow_capture_restart(mac);
+```
+
+只在 `captureRunning` 时重建 —— 没客户端时不该顺手把录屏拉起来
+（那会让菜单栏又出现「正在共享」）。
+
+### 输入与光标必须排除黑边
+
+surface 坐标不再线性等于显示器坐标了。要把 surface 点映射回显示器点，
+得先减偏移、再乘比例：
+
+```c
+static CGPoint mac_shadow_point(const macShadowSubsystem* mac, UINT16 x, UINT16 y)
+{
+    scaleX = bounds.size.width  / contentWidth;
+    scaleY = bounds.size.height / contentHeight;
+
+    px = bounds.origin.x + (x - contentLeft) * scaleX;
+    py = bounds.origin.y + (y - contentTop)  * scaleY;
+    /* 再夹到 bounds 内：黑边上的点击不该跑到屏幕外 */
+}
+```
+
+`mac_shadow_cursor_send_position()` 做反向映射，同理。
+
+### 客户端记住尺寸
+
+新增 `clientWidth` / `clientHeight`。显示器中途变化（合盖、插拔）后要重新套用，
+否则客户端会突然收到一个别的尺寸的桌面。
+
+### 顺手删掉的死代码
+
+`mode_equal` / `mode_better` / `mode_for` / `mode_set` / `resize_worthwhile` /
+`mode_hidpi` 六个函数（约 141 行）以及 `originalDisplay` / `originalMode` /
+`clientMode` 三个字段，全部无用 —— 不再切模式了。留着只会误导后来人。
+
+## 验收：像素级，不是"看着差不多"
+
+`/tmp/verify_matrix.swift` —— 按完全相同的算法与 `SCStreamConfiguration` 抓真实帧，
+在内存里逐像素量黑边。本机 1920×1080 面板的实测结果：
+
+| 客户端 | 画面位置与大小 | 上/下/左/右黑边 | 画面比例 |
+|---|---|---|---|
+| **2240×1400** (16:10) | 2240×1260 @ (0,70) | **70 / 70 / 0 / 0** | 1.7778 |
+| 1920×1080 (同尺寸) | 1920×1080 @ (0,0) | 0 / 0 / 0 / 0 | 1.7778 |
+| 1920×1440 (4:3) | 1920×1080 @ (0,180) | 180 / 180 / 0 / 0 | 1.7778 |
+| 1600×1280 (5:4) | 1600×900 @ (0,190) | 190 / 190 / 0 / 0 | 1.7778 |
+| 1280×800 (16:10) | 1280×720 @ (0,40) | 40 / 40 / 0 / 0 | 1.7778 |
+| 2560×1080 (超宽) | 1920×1080 @ (320,0) | 0 / 0 / 320 / 320 | 1.7778 |
+
+**6/6 全部通过**，判据是四条同时成立：
+
+1. 实测内容矩形与计划值误差 ≤ 2px（只允许取整差）
+2. 有一对边黑边为 **0**（长边真的贴满了）
+3. 留下的那对边左右/上下对称（画面居中）
+4. 黑边像素**纯黑**（`borderMax = 0`），且画面比例恒定 1.7778
+
+服务端日志也会打一行同源信息，排障先看它：
+
+```
+[mac_shadow_set_surface_size]: surface 2240x1400, picture 2240x1260 at (0,70): 140px borders
+```
 
 ---
 
@@ -323,18 +459,23 @@ if (!mac_shadow_resize_worthwhile(...)) { ... goto out; }
 | 日志里的致命 ERROR | 有 | 无（重试期降为 DBG） |
 | 熄屏连接结果 | ❌ 被踢出 | ✅ 连上并唤醒屏幕 |
 | 屏幕状态变化 | `asleep=1` 保持不变 | `asleep=1` → `active=1 asleep=0` |
+| 每次连接物理屏闪黑 | 1~2 秒 | **不闪**（不再切模式） |
+| 2240×1400 客户端黑边 | 四周各 160px | **仅上下各 70px，左右 0** |
+| 客户端画面比例 | 被拉伸/未填满 | **严格 16:9（1.7778）** |
 
 关键日志（修复后，熄屏启动）：
 
 ```
 [10:42:58:870] cannot create the capture now (the display may be asleep); it will be created when a client connects
 [10:43:07]     客户端已连接：127.0.0.1（当前 1 个会话）
-[10:43:16:005] mac_shadow_mode_follow: display 2: no mode for a 1920x1080 client   ← 抓屏已成功
+[10:43:16:005] mac_shadow_mode_follow: a client wants 2240x1400: the picture is scaled to fit, the display keeps its own mode
+[10:43:16:006] mac_shadow_set_surface_size: surface 2240x1400, picture 2240x1260 at (0,70): 140px borders
 [10:43:19]     客户端已断开，等待新连接
 ```
 
-`mode_follow` 只在抓屏成功、开始调分辨率时才被调用 —— 它出现即证明抓屏通了。
-客户端持续 12 秒被 `timeout` 杀掉，全程未被踢出。
+`mode_follow` 只在抓屏成功后才被调用 —— 它出现即证明抓屏通了。
+而那行 `surface ... picture ... borders` 就是「黑边对不对」的直接依据：
+`picture` 就是画面真正占的矩形，两侧剩下的就是黑边。
 
 ## ⚠️ 必须用带 TCC 授权的 App 测「客户端连上」这半边
 
@@ -406,6 +547,21 @@ make install
 
 ---
 
+## 端到端：进程存活 + 日志命中，缺一不可
+
+像素级验证（上一节）证明「算法与 SCK 行为」是对的，但它不经过 RDP 链路。
+端到端还要确认两件事：
+
+| 检查项 | 怎么看 |
+|---|---|
+| 服务端**没崩** | 连接后 3389 仍在 LISTEN；`~/Library/Logs/DiagnosticReports/` 没有新 `.ips` |
+| 新逻辑**真跑了** | 日志里有 `mac_shadow_set_surface_size: surface ... picture ...` |
+
+这两条同时成立，才说明改动在真实链路里生效。
+只看「连上了」不够 —— 帧尺寸不符时是**静默丢弃**，客户端表现就是黑屏。
+
+---
+
 # 副作用
 
 - **首帧延迟**：客户端连上后才有第一帧，多几十毫秒（等 `mac_capture_start`）。感知不到。
@@ -414,3 +570,11 @@ make install
   锁屏状态保持不变，不会替你解锁。
 - **显示器睡眠时不检测变化**：这是刻意的。睡着就是睡着，没有任何"变化"可言，
   而所有基于 `CGDisplayIsActive` 的判断在这个状态下都是错的。
+- **物理显示模式不再变了**：连接/断开都不切分辨率，屏幕不再闪。
+  代价是桌面尺寸不再等于物理分辨率 —— 但客户端看到的画面比例是**严格正确**的。
+- **非等比的空间会被补黑**：16:9 屏配 16:10 窗口时上下各留一条黑边。
+  这是「保持比例」的必然结果，不是缺陷。想彻底消除，得让客户端分辨率的
+  宽高比与显示器一致（这次能做到，但用户明确说留黑边可接受）。
+- **surface 内存按客户端尺寸算**：新增 `MAC_SHADOW_MAX_SURFACE_PIXELS`
+  （16M 像素）上限，`width*height*4` 的缓冲区不会被客户端要的超大尺寸吃光。
+  超过上限的尺寸被拒绝，保持原尺寸。

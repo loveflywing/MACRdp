@@ -1,6 +1,6 @@
---- mac_shadow.h.orig
-+++ mac_shadow.h
-@@ -48,6 +48,12 @@
+--- server/shadow/Mac/mac_shadow.h
++++ server/shadow/Mac/mac_shadow.h
+@@ -48,15 +48,47 @@
  	/* the display shared, in global display coordinates (points) */
  	CGDirectDisplayID display;
  	CGRect bounds;
@@ -13,7 +13,32 @@
  	/* the size of the surface and of the captured frames, in pixels */
  	UINT32 width;
  	UINT32 height;
-@@ -57,6 +63,9 @@
+ 
++	/* 本项目补丁：画面在 surface 里的实际位置。
++	 *
++	 * 显示器的分辨率（16:9 / 4:3 / 5:16）和客户端窗口的比例（16:10 的笔记本
++	 * 最常见）经常对不上，而面板根本没有那个比例的模式 —— 切模式永远配不上。
++	 * 所以改成：surface 直接按客户端要的尺寸，让 ScreenCaptureKit 把显示器
++	 * 画面**等比缩放**后居中放进这个尺寸，空出来的地方由它补黑。
++	 * 实测（macOS 27 / M6）：16:9 的屏抓成 2240x1400，得到 2240x1260 的画面
++	 * 居中、上下各 70px 纯黑，画面比例精确保持 16:9。
++	 *
++	 * 代价是 surface 坐标不再线性等于显示器坐标，输入和光标要按这组值换算：
++	 * 显示器点 = bounds.origin + (surface 点 - contentLeft/Top) * 比例。
++	 * 尺寸正好等于某个显示模式时内容区就是整个 surface，偏移为 0。 */
++	UINT32 contentWidth;
++	UINT32 contentHeight;
++	UINT32 contentLeft;
++	UINT32 contentTop;
++
++	/* 本项目补丁：客户端要的尺寸（0 = 没有客户端提过）。
++	 * 显示器中途变化（合盖、插拔）后要重新套用，否则客户端会突然收到
++	 * 一个别的尺寸的桌面。 */
++	UINT32 clientWidth;
++	UINT32 clientHeight;
++
+ 	/* the stream, how it was made (to make it again) and the event its end
+ 	 * sets: it ends when the display turns off, and starts again once the
  	 * display is back */
  	macCapture *capture;
  	macCaptureConfig config;
@@ -23,3 +48,27 @@
  	HANDLE lostEvent;
  	/* when the displays were last looked at */
  	UINT64 displaysChecked;
+@@ -108,19 +140,16 @@
+ 	UINT64 pointerInput;
+ 	BOOL cursorResend;
+ 
+-	/* the display takes the size of the client (FREERDP_SHADOW_MAC_RESIZE). Under
+-	 * clientLock: the interactive clients and the one whose size the display has.
++	/* 客户端尺寸是否跟随（FREERDP_SHADOW_MAC_RESIZE，默认开）。Under
++	 * clientLock: the interactive clients and the one whose size the surface has.
+ 	 * The interactive clients are the ones counted when they connected: a client
+ 	 * can lose or gain its right to interact meanwhile (ENCOMSP), so it is looked
+ 	 * up when it leaves instead of being judged again.
+-	 * Only on the subsystem thread: the mode the display had before (set again when
+-	 * the last interactive client leaves) and the mode set for a client */
++	 * 本项目补丁（v2.3）：这里早先是「把显示器切到客户端分辨率」，现在只是
++	 * 「把 surface 改成客户端尺寸、画面等比缩放」，不再碰物理显示模式。 */
+ 	BOOL resize;
+ 	wArrayList *interactive;
+ 	rdpShadowClient *sizeClient;
+-	CGDirectDisplayID originalDisplay;
+-	CGDisplayModeRef originalMode;
+-	CGDisplayModeRef clientMode;
+ 	/* the size requests posted to the subsystem thread, and the last one it handled */
+ 	volatile LONG sizeRequested;
+ 	volatile LONG sizeHandled;

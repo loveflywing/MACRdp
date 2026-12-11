@@ -1,6 +1,20 @@
---- mac_capture.m.orig
-+++ mac_capture.m
-@@ -274,7 +274,37 @@
+--- server/shadow/Mac/mac_capture.m
++++ server/shadow/Mac/mac_capture.m
+@@ -53,6 +53,13 @@
+ 	dispatch_queue_t videoQueue;
+ 	dispatch_queue_t audioQueue;
+ 	BOOL running;
++	/* 本项目补丁：填充黑边用的颜色。
++	 *
++	 * SCStreamConfiguration.backgroundColor 是 assign（unowned(unsafe)）语义：
++	 * 设进去不会 retain，而 SCStream 初始化时会对它做 CGColorCreateCopy。
++	 * 所以必须自己留一个引用、等流销毁再 release —— 否则就是
++	 * 「用已经释放的颜色去拷贝」→ EXC_BAD_ACCESS（实测崩在 copyWithZone）。 */
++	CGColorRef backgroundColor;
+ };
+ 
+ static void mac_capture_log_error(const char *what, NSError *error)
+@@ -274,7 +281,37 @@
  			return display;
  	}
  
@@ -39,7 +53,39 @@
  	return nil;
  }
  
-@@ -368,7 +398,8 @@
+@@ -305,6 +342,31 @@
+ 		streamConfig.colorSpaceName = kCGColorSpaceSRGB;
+ 		streamConfig.minimumFrameInterval = CMTimeMake(1, (int32_t)MAX(config->fps, 1));
+ 		streamConfig.showsCursor = config->showCursor;
++
++		/* 本项目补丁：画面等比缩放后放进指定矩形，其余补黑。
++		 *
++		 * 显示器的比例（16:9）和客户端窗口的比例（16:10）对不上时，
++		 * 面板并没有对应模式可切，切了也配不上。这里让 ScreenCaptureKit
++		 * 自己缩放并摆放，服务端就得到一个「长边贴满、短边黑边」的画面。
++		 * 实测坐标是输出坐标、左上原点，且脏矩形也按同一坐标系给出，
++		 * 所以增量拷贝不用另外换算。destination 为空时按原来的行为走。 */
++		const CGRect dest = config->destination;
++		if ((dest.size.width >= 1.0) && (dest.size.height >= 1.0))
++		{
++			streamConfig.destinationRect = dest;
++			/* 填充区要稳定可见的黑：不设时系统给的是透明黑，
++			 * 客户端不做 alpha 混合时看着没问题，但换个客户端就可能
++			 * 变成未定义的颜色。显式给一个不透明的黑最稳。
++			 *
++			 * 注意：这个属性不 retain，而 SCStream 初始化时会 CGColorCreateCopy
++			 * 它，所以引用必须活到流销毁（见 mac_capture_free 里的 release）。 */
++			capture->backgroundColor = CGColorCreateSRGB(0.0, 0.0, 0.0, 1.0);
++			if (capture->backgroundColor)
++				streamConfig.backgroundColor = capture->backgroundColor;
++			else
++				WLog_WARN(TAG, "cannot make the black border colour: the border may flicker");
++		}
++
+ 		/* the subsystem keeps the newest frame until it was sent: leave
+ 		 * ScreenCaptureKit enough buffers to go on */
+ 		streamConfig.queueDepth = 5;
+@@ -368,7 +430,8 @@
  	return NULL;
  }
  
@@ -49,7 +95,7 @@
  {
  	__block NSError *error = nil;
  	__block BOOL answered = NO;
-@@ -384,12 +415,23 @@
+@@ -384,12 +447,23 @@
  	        0 ||
  	    !answered || error)
  	{
@@ -74,7 +120,7 @@
  BOOL mac_capture_start(macCapture *capture)
  {
  	if (!capture || !capture->stream)
-@@ -404,6 +446,21 @@
+@@ -404,6 +478,21 @@
  	return capture->running;
  }
  
@@ -96,3 +142,42 @@
  void mac_capture_stop(macCapture *capture)
  {
  	if (!capture || !capture->stream || !capture->running)
+@@ -436,5 +525,9 @@
+ 		capture->audioQueue = nil;
+ 	}
+ 
++	/* 流已经销毁，现在才能放掉填充色（它是 assign，不进 ARC 的账） */
++	if (capture->backgroundColor)
++		CGColorRelease(capture->backgroundColor);
++
+ 	free(capture);
+ }
+--- server/shadow/Mac/mac_capture.h
++++ server/shadow/Mac/mac_capture.h
+@@ -46,6 +46,13 @@
+ 	CGDirectDisplayID display;
+ 	size_t width;  /* of the frames, in pixels */
+ 	size_t height; /* of the frames, in pixels */
++	/* 本项目补丁：画面在帧里的位置（像素，左上原点，输出坐标）。
++	 *
++	 * 显示器的比例和 frame 的比例经常对不上（16:9 的屏，16:10 的笔记本窗口），
++	 * 而面板根本没有那个比例的模式。让 ScreenCaptureKit 把画面等比缩放后
++	 * 放进这个矩形，剩下的地方补背景色，就能做到「长边贴上、短边留黑边」。
++	 * 宽或高为 0 表示不指定，由 ScreenCaptureKit 自己居中放置。 */
++	CGRect destination;
+ 	UINT32 fps;
+ 	BOOL showCursor;
+ 	BOOL audio;       /* capture the sound the computer plays (macOS 13) */
+@@ -75,6 +82,12 @@
+ 	WINPR_ATTR_NODISCARD
+ 	BOOL mac_capture_start(macCapture *capture);
+ 
++	/* 和 mac_capture_start 一样，但失败时不打 ERROR 日志。
++	 * 显示器刚醒时 start 失败是预期内的（调用方会重试），
++	 * 打 ERROR 会让日志看着像真出事了，用户报障时很难分辨。 */
++	WINPR_ATTR_NODISCARD
++	BOOL mac_capture_start_quiet(macCapture *capture);
++
+ 	void mac_capture_stop(macCapture *capture);
+ 
+ #ifdef __cplusplus
