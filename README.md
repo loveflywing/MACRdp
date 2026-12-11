@@ -75,7 +75,7 @@ git clone -b 3.34.2 --depth 1 https://github.com/FreeRDP/FreeRDP.git /tmp/freerd
 cd /tmp/freerdp-src
 
 # 2.1 打上「抓屏按需启动」补丁（可选，但强烈建议，见下方说明）
-patch -p0 < /path/to/mac-rdp/patches/0001-defer-capture-until-client-connects.patch
+patch -p0 < /path/to/mac-rdp/patches/0001-mac-shadow-full.patch
 
 cmake -B build -G Ninja \
   -DCMAKE_INSTALL_PREFIX="$HOME/Applications/freerdp" \
@@ -169,7 +169,7 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp \
 
 ## 抓屏按需启动
 
-这是本项目打的那一个补丁，值得单独说。
+这是本项目打的补丁之一，值得单独说。
 
 FreeRDP 原版的 macOS shadow server 一启动就立刻开始抓屏。
 macOS 对此的反应是在菜单栏弹一个常驻提示：
@@ -179,7 +179,7 @@ macOS 对此的反应是在菜单栏弹一个常驻提示：
 问题是：**这个提示一弹出来就不会消失，哪怕根本没有客户端在连。**
 你只是让服务待命，系统却一直在告诉你「有人在看你的屏幕」。
 
-`patches/0001-defer-capture-until-client-connects.patch` 改的就是这个：
+`patches/0001-mac-shadow-full.patch` 改的就是这个：
 把 `mac_capture_start()` 从「服务启动时」推迟到「第一个客户端连上时」，
 断开后自动释放。效果：
 
@@ -188,6 +188,129 @@ macOS 对此的反应是在菜单栏弹一个常驻提示：
 - 断开 → 提示消失，抓屏资源释放
 
 副作用：客户端连上后要等几十毫秒才出第一帧。实测感知不到。
+
+---
+
+## 锁屏 / 熄屏也能连进来
+
+**这是本项目最关键的补丁，解决了一个看起来「不可能」的问题。**
+
+默认情况下（原版 FreeRDP），Mac 一旦锁屏或显示器熄灭，远程就连不进来了。
+这不是权限问题，而是三个连锁的 bug 叠在一起：
+
+### 死因一：枚举显示器时排除了睡眠中的屏
+
+```c
+// 上游代码
+CGGetActiveDisplayList(...)   // 只返回「正在活动」的显示器
+```
+
+显示器一睡，活动列表就空了 → `count == 0` → `no display found` →
+**整个 shadow server 起不来**。
+
+如果服务是「登录时自动启动」的，而启动那一刻屏幕恰好睡着，服务就从开机起就没起来。
+
+**修法**：改用 `CGGetOnlineDisplayList()`，它返回所有**在线**显示器（含睡眠中的）。
+服务能正常初始化，屏幕保持熄灭。
+
+### 死因二：init 阶段强制创建抓屏对象
+
+```c
+// 上游代码
+mac->capture = mac_capture_new(&mac->config);
+if (!mac->capture) return -1;      // ← 直接让整个服务退出
+```
+
+`mac_capture_new()` 要问 ScreenCaptureKit 拿「可抓取的显示器」列表，
+**睡眠的屏幕不在那个列表里**，于是创建失败，服务又起不来。
+
+**修法**：降级为警告。我们的「按需抓屏」本来就不需要 init 阶段有对象，
+等客户端连上时再创建。
+
+### 死因三：唤醒显示器的代码在检查之后
+
+```c
+// 上游代码顺序
+1. mac_shadow_ensure_capture()        // 先检查显示器（睡着就 return FALSE）
+2. IOPMAssertionDeclareUserActivity() // 才想着叫醒它（永远走不到）
+```
+
+**先检查门开没开，开不了就放弃；钥匙明明在手里，但没掏出来。**
+
+**修法**：加 `mac_shadow_wake_display()`，把顺序倒过来 ——
+先 `IOPMAssertionDeclareUserActivity()` 唤醒，轮询等显示器真的亮起来（最多 3 秒），
+然后再启动抓屏。
+
+### 实测验证
+
+```
+连接前: Active: 0  Asleep: 1   ← 屏幕完全睡眠，服务已在监听
+连接后: Active: 1  Asleep: 0   ← 屏幕被自动唤醒
+客户端: exit status SUCCESS [0]
+```
+
+**屏幕熄灭、锁屏状态下，客户端能连进来，并且屏幕会被点亮。**
+
+> **说明**：抓到的是锁屏界面（时钟、头像、密码框），不是你的桌面。
+> 想进桌面仍然要输入密码 —— 这是 macOS 的安全设计，不能也不该绕过。
+> 唤醒显示器后 Mac 自己的屏也会亮，因为抓屏必须有像素可抓。
+
+---
+
+## 分辨率自适应（以及它的物理上限）
+
+客户端连进来时，Mac 的显示器会切到与客户端匹配的分辨率，断开后自动还原。
+
+**之前这是个 bug**：代码里设的环境变量名写错了。
+
+```c
+// mac_shadow.c 里定义的是
+#define MAC_SHADOW_RESIZE_ENV "FREERDP_SHADOW_MAC_RESIZE"
+```
+
+而代码一直设的是 `FREERDP_SHADOW_RESIZE` —— **少一个 `_MAC`**。
+这个错误不报错、不警告，只是完全不生效。修正后实测：
+
+```
+连接前: 1920 x 1080
+连接中: 3360 x 1890   ← 跟随客户端切换
+断开后: 1920 x 1080   ← 自动还原
+```
+
+### ⚠️ 但这里有个物理上限，必须说清楚
+
+**shadow 模式是「镜像物理屏幕」，不是「创建虚拟桌面」。**
+
+这是它和 Windows RDP 的本质区别：
+
+| | Windows RDP | MacRDP（shadow） |
+|---|---|---|
+| 桌面来源 | 服务端**合成**一个任意尺寸的虚拟桌面 | **镜像**物理屏幕的像素 |
+| 能否任意分辨率 | ✅ 可以 | ❌ 只能选显示器支持的模式 |
+| 能否任意宽高比 | ✅ 可以 | ❌ 受面板物理比例限制 |
+
+所以如果客户端的宽高比和你的显示器不同，**必然留黑边**，改不了。
+
+实际案例（一块 16:9 的 4K 显示器）：
+
+```
+显示器可用模式的宽高比: 0.889(竖), 1.250(5:4), 1.333(4:3), 1.778(16:9)
+16:10 模式数量: 0        ← 一个都没有
+16:9  模式数量: 337
+```
+
+客户端是 **2240×1400（16:10）**，而面板上**没有任何 16:10 模式** ——
+16:10 的画面怎么塞都会留边，除非裁掉内容或拉伸变形。
+
+**能改善的做法**：
+
+1. **让两边宽高比一致** —— 客户端全屏时选与 Mac 显示器相同的比例（如 16:9）
+2. **客户端用「智能缩放」** —— mstsc 的「智能大小」会让画面拉伸填满，代价是轻微变形
+3. **接受黑边** —— 画面清晰、比例正确，只是不铺满
+
+> 真正的「任意分辨率虚拟桌面」需要用 FreeRDP 的 **RAIL / 虚拟显示器**模式，
+> 那是另一套架构（不镜像物理屏，而是新建虚拟桌面）。
+> 本项目基于 shadow 模式，做不到这一点。
 
 ---
 
@@ -326,7 +449,7 @@ mac-rdp/
 │   ├── ContentView.swift     ← SwiftUI 界面
 │   └── legacy-launcher.sh    ← 最早的纯 bash 启动器（历史遗留）
 ├── patches/
-│   ├── 0001-defer-capture-until-client-connects.patch
+│   ├── 0001-mac-shadow-full.patch
 │   ├── mac_shadow.c.patched  ← 打补丁后的完整文件（方便对照）
 │   └── README.md
 ├── tools/

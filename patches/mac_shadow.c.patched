@@ -184,16 +184,56 @@ static UINT32 mac_shadow_list_displays(MONITOR_DEF* monitors, CGDirectDisplayID*
 	CGDirectDisplayID active[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
 	uint32_t count = 0;
 
-	if (CGGetActiveDisplayList(ARRAYSIZE(active), active, &count) != kCGErrorSuccess)
+	/* 本项目补丁：用 Online 而不是 Active。
+	 *
+	 * 上游这里调 CGGetActiveDisplayList()，它只返回**正在活动**的显示器。
+	 * 而显示器一进入睡眠（锁屏、熄屏、合盖），活动列表就为空，
+	 * count == 0 → mac_shadow_subsystem_init() 报 "no display found" →
+	 * 整个 shadow server 起不来。
+	 *
+	 * 后果很严重：如果服务是从「登录时自动启动」拉起的，而那时屏幕恰好睡着，
+	 * 服务从开机就没起来，之后任何客户端都连不上 —— 这正是
+	 * 「Mac 锁屏后连不进来」最底层的原因，比抓屏失败还早一步。
+	 *
+	 * CGGetOnlineDisplayList() 返回所有**在线**的显示器（含睡眠中的），
+	 * 尺寸和坐标依然有效。这样服务能正常初始化，屏幕保持熄灭，
+	 * 等真正有客户端连接时再唤醒（见 mac_shadow_wake_display）。
+	 *
+	 * 为什么不直接在这里唤醒显示器：那会让「开机自启」变成「开机就点亮屏幕」，
+	 * 半夜重启会把整个房间照醒。唤醒必须延迟到有客户端真的连进来那一刻。 */
+	if (CGGetOnlineDisplayList(ARRAYSIZE(active), active, &count) != kCGErrorSuccess)
 		return 0;
+
+	if (count == 0)
+	{
+		/* 极端情况：连在线列表都空（外接屏全部拔掉且合盖）。
+		 * 退回 Active 列表，至少不会因为接口选择而误判。 */
+		if (CGGetActiveDisplayList(ARRAYSIZE(active), active, &count) != kCGErrorSuccess)
+			return 0;
+	}
 
 	count = MIN(count, maxMonitors);
 	CGFloat minX = 0;
 	CGFloat minY = 0;
 
+	/* 显示器睡眠时 CGDisplayBounds 可能返回零尺寸（取决于机型与连接方式）。
+	 * 零尺寸会让虚拟屏幕变成 0x0，客户端收到一个不存在的桌面。
+	 * 此时退回当前显示模式的点尺寸 —— 睡眠不会改变模式，尺寸依然准确。 */
 	for (uint32_t x = 0; x < count; x++)
 	{
-		const CGRect rect = CGDisplayBounds(active[x]);
+		CGRect rect = CGDisplayBounds(active[x]);
+		if (rect.size.width < 1 || rect.size.height < 1)
+		{
+			CGDisplayModeRef mode = CGDisplayCopyDisplayMode(active[x]);
+			if (mode)
+			{
+				rect.size.width = (CGFloat)CGDisplayModeGetWidth(mode);
+				rect.size.height = (CGFloat)CGDisplayModeGetHeight(mode);
+				CGDisplayModeRelease(mode);
+				WLog_INFO(TAG, "display %u: asleep with no bounds, using its mode %gx%g",
+				          (unsigned)active[x], rect.size.width, rect.size.height);
+			}
+		}
 		minX = MIN(minX, rect.origin.x);
 		minY = MIN(minY, rect.origin.y);
 	}
@@ -201,7 +241,17 @@ static UINT32 mac_shadow_list_displays(MONITOR_DEF* monitors, CGDirectDisplayID*
 	const CGDirectDisplayID mainDisplay = CGMainDisplayID();
 	for (uint32_t x = 0; x < count; x++)
 	{
-		const CGRect rect = CGDisplayBounds(active[x]);
+		CGRect rect = CGDisplayBounds(active[x]);
+		if (rect.size.width < 1 || rect.size.height < 1)
+		{
+			CGDisplayModeRef mode = CGDisplayCopyDisplayMode(active[x]);
+			if (mode)
+			{
+				rect.size.width = (CGFloat)CGDisplayModeGetWidth(mode);
+				rect.size.height = (CGFloat)CGDisplayModeGetHeight(mode);
+				CGDisplayModeRelease(mode);
+			}
+		}
 		MONITOR_DEF* monitor = &monitors[x];
 		monitor->left = (INT32)(rect.origin.x - minX);
 		monitor->top = (INT32)(rect.origin.y - minY);
@@ -1264,6 +1314,11 @@ static void mac_shadow_subsystem_process_message(macShadowSubsystem* mac, wMessa
 		message->Free(message);
 }
 
+/* 定义在后面（见「唤醒显示器」一节），这里先声明。
+ * 显示器是否就绪 / 唤醒显示器：capture_restart 与 ensure_capture 都要用。 */
+static BOOL mac_shadow_display_ready(macShadowSubsystem* mac);
+static BOOL mac_shadow_wake_display(macShadowSubsystem* mac);
+
 /* Replaces the stream that ended with a new one. It fails while there is no
  * display to capture (the display is off, the lid is closed). */
 static BOOL mac_shadow_capture_restart(macShadowSubsystem* mac)
@@ -1277,9 +1332,16 @@ static BOOL mac_shadow_capture_restart(macShadowSubsystem* mac)
 	if (!wanted)
 		return FALSE;
 
-	/* ask Quartz first: ScreenCaptureKit would log an error on every try */
-	if (!CGDisplayIsActive(mac->display) || CGDisplayIsAsleep(mac->display))
-		return FALSE;
+	/* 显示器在做睡眠/唤醒切换，或已经睡下去：
+	 * 有客户端在等就把它叫醒，没客户端就静默返回 —— 后者是正常待机，不该有副作用。 */
+	if (!mac_shadow_display_ready(mac))
+	{
+		EnterCriticalSection(&mac->clientLock);
+		const BOOL waiting = (mac->clients > 0);
+		LeaveCriticalSection(&mac->clientLock);
+		if (!waiting || !mac_shadow_wake_display(mac))
+			return FALSE;
+	}
 
 	mac_capture_free(mac->capture);
 	mac->capture = mac_capture_new(&mac->config);
@@ -1603,9 +1665,25 @@ static int mac_shadow_subsystem_init(rdpShadowSubsystem* subsystem)
 		                              .context = mac };
 	mac->config = config;
 
+	/* 本项目补丁：init 阶段创建抓屏对象失败不再是致命错误。
+	 *
+	 * 上游这里是：
+	 *     mac->capture = mac_capture_new(&mac->config);
+	 *     if (!mac->capture) return -1;
+	 *
+	 * 而 mac_capture_new() 内部要问 ScreenCaptureKit 拿「可抓取的显示器」列表
+	 * （SCShareableContent），**睡眠中的显示器不在那个列表里**。
+	 * 于是只要服务是在屏幕熄灭时启动的（锁屏、熄屏、合盖、开机时还没亮屏），
+	 * 整个 shadow server 就起不来 —— 这是「锁屏后连不进来」最底层的死因。
+	 *
+	 * 我们的补丁本身已经把抓屏改成「有客户端才启动」，init 阶段本来就不需要
+	 * 这个对象。所以这里降级为「建不出来就算了」：服务照常起来、照常监听，
+	 * 等第一个客户端连上时，mac_shadow_ensure_capture() 会先唤醒显示器，
+	 * 再重新创建抓屏对象。 */
 	mac->capture = mac_capture_new(&mac->config);
 	if (!mac->capture)
-		return -1;
+		WLog_WARN(TAG, "cannot create the capture now (the display may be asleep); "
+		               "it will be created when a client connects");
 
 	/* without it the rest works: the clients simply get no clipboard channel */
 	mac->clipboard = mac_clipboard_new(subsystem->server);
@@ -1761,14 +1839,79 @@ WINPR_ATTR_NODISCARD
  *   - subsystem_thread 里 sleep 到期会调 mac_shadow_capture_restart()，
  *     它在 capture == nullptr 时新建，所以停止后自动重连也能恢复。
  * -------------------------------------------------------------------------- */
+/* ----------------------------------------------------------------------------
+ * 唤醒显示器（本项目补丁，非上游代码）
+ *
+ * 为什么改：
+ *   这是「Mac 锁屏/熄屏后连不上」的真正根因，而且顺序是反的。
+ *
+ *   上游在 mac_shadow_client_connect() 里的顺序是：
+ *     1. mac_shadow_ensure_capture()   ← 先检查 CFDisplayIsAsleep
+ *     2. IOPMAssertionDeclareUserActivity ← 才想着唤醒显示
+ *   第 1 步发现显示器在睡就直接 return FALSE，连接当场被拒；
+ *   第 2 步永远走不到。等于「先看看门开没开，开不了就算了，钥匙在我手里但没掏」。
+ *
+ *   注意：这不是「锁屏」的问题，锁屏画面本身 ScreenCaptureKit 是能抓的。
+ *   真正抓不到的是**关掉的显示器**（锁屏通常伴随显示器休眠，两个现象叠在一起，
+ *   所以看起来像是「锁屏就不能连」）。
+ *
+ * 改法：
+ *   进入 ensure_capture 时，如果显示器不在活动状态：
+ *     1. IOPMAssertionDeclareUserActivity(kIOPMUserActiveRemote) 唤醒显示器
+ *        —— 相当于远程用户按了一下键盘
+ *     2. 轮询等待显示器醒来，最多 MAC_SHADOW_WAKE_WAIT_MS
+ *     3. 醒了就继续启动抓屏；超时才失败
+ *
+ * 副作用：
+ *   显示器被唤醒后，Mac 自己那块屏也会亮。这是必要的代价 ——
+ *   不亮就没有像素可抓。锁屏状态保持不变，不会替你解锁。
+ * -------------------------------------------------------------------------- */
+#define MAC_SHADOW_WAKE_WAIT_MS 3000
+#define MAC_SHADOW_WAKE_POLL_MS 100
+
+static BOOL mac_shadow_display_ready(macShadowSubsystem* mac)
+{
+	return CGDisplayIsActive(mac->display) && !CGDisplayIsAsleep(mac->display);
+}
+
+/* 唤醒显示器并等它真的亮起来。显示器本来就开着时立即返回 TRUE。 */
+static BOOL mac_shadow_wake_display(macShadowSubsystem* mac)
+{
+	if (mac_shadow_display_ready(mac))
+		return TRUE;
+
+	WLog_INFO(TAG, "the display is off, asking the system to wake it");
+
+	IOPMAssertionID activity = kIOPMNullAssertionID;
+	if (IOPMAssertionDeclareUserActivity(CFSTR("FreeRDP shadow server: a client connects"),
+	                                     kIOPMUserActiveRemote, &activity) != kIOReturnSuccess)
+		WLog_WARN(TAG, "could not declare user activity");
+	else
+		(void)IOPMAssertionRelease(activity);
+
+	for (UINT32 waited = 0; waited < MAC_SHADOW_WAKE_WAIT_MS; waited += MAC_SHADOW_WAKE_POLL_MS)
+	{
+		if (mac_shadow_display_ready(mac))
+		{
+			WLog_INFO(TAG, "the display woke up after %" PRIu32 " ms", waited);
+			return TRUE;
+		}
+		Sleep(MAC_SHADOW_WAKE_POLL_MS);
+	}
+
+	WLog_WARN(TAG, "the display did not wake up within %d ms", MAC_SHADOW_WAKE_WAIT_MS);
+	return mac_shadow_display_ready(mac);
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL mac_shadow_ensure_capture(macShadowSubsystem* mac)
 {
 	if (mac->captureRunning && mac->capture)
 		return TRUE;
 
-	/* 屏幕没开（关盖、显示器睡眠）时 Quartz 会先告诉我们，别让 ScreenCaptureKit 白报错 */
-	if (!CGDisplayIsActive(mac->display) || CGDisplayIsAsleep(mac->display))
+	/* 先叫醒显示器，再判断它能不能抓 —— 顺序不能反。
+	 * 原来这里只判断不唤醒，锁屏/熄屏状态下会直接把连接踢掉。 */
+	if (!mac_shadow_wake_display(mac))
 	{
 		WLog_WARN(TAG, "cannot start capture: the display is not active");
 		return FALSE;

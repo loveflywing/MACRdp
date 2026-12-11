@@ -120,15 +120,35 @@ screencapture -x -R 0,0,1920,40 during.png
 
 | 文件 | 说明 |
 |---|---|
-| `0001-defer-capture-until-client-connects.patch` | 统一 diff，可 `patch -p0` 打到源码 |
-| `mac_shadow.c.patched` | 改完的完整源文件（68 KB） |
-| `mac_shadow.h.patched` | 改完的头文件 |
+| `0001-mac-shadow-full.patch` | 统一 diff（含全部 4 组改动），可 `patch -p0` 打到源码 |
+| `mac_shadow.c.patched` | 改完的完整源文件（73 KB），可直接替换 |
+
+补丁包含四组改动：
+
+1. **抓屏按需启动** —— 待命时不抓屏，消除「正在共享这台 Mac」常驻提示
+2. **锁屏/熄屏可连** —— 详见下方「三处死因」
+3. **分辨率跟随** —— 客户端尺寸变化时切换显示器模式，断开还原
+4. **唤醒显示器** —— 客户端连入时若屏幕睡着，先叫醒再抓屏
+
+## 锁屏/熄屏为什么连不上（三处死因）
+
+这是最容易踩的坑，三个 bug 连环相扣：
+
+| # | 原代码 | 后果 | 修法 |
+|---|--------|------|------|
+| 1 | `CGGetActiveDisplayList()` | 屏幕睡了列表为空 → `no display found` → **服务起不来** | 改 `CGGetOnlineDisplayList()` |
+| 2 | init 里 `if (!mac->capture) return -1` | 睡眠屏不在 SCShareableContent 里 → **服务起不来** | 降级为警告，连上再建 |
+| 3 | 先 `ensure_capture()` 后 `DeclareUserActivity()` | 检查时屏还睡着就放弃，唤醒代码永远走不到 | 加 `mac_shadow_wake_display()`，先醒后抓 |
+
+**注意**：这不是「锁屏」的问题。锁屏画面 ScreenCaptureKit 本来就能抓，
+真正抓不到的是**关掉的显示器**。锁屏通常伴随显示器休眠，两个现象叠在一起，
+所以看起来像「锁屏就不能连」。
 
 ## 重新应用
 
 ```bash
 cd /path/to/freerdp-src
-patch -p0 < patches/0001-defer-capture-until-client-connects.patch
+patch -p0 < /path/to/mac-rdp/patches/0001-mac-shadow-full.patch
 cd build
 cmake --build . --target freerdp-shadow-cli -j8
 cmake --install .
