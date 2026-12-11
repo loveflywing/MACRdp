@@ -196,7 +196,8 @@ macOS 对此的反应是在菜单栏弹一个常驻提示：
 **这是本项目最关键的补丁，解决了一个看起来「不可能」的问题。**
 
 默认情况下（原版 FreeRDP），Mac 一旦锁屏或显示器熄灭，远程就连不进来了。
-这不是权限问题，而是三个连锁的 bug 叠在一起：
+这不是权限问题，而是**四个**连锁的 bug 叠在一起。
+（前两个让服务根本起不来，后两个让它起来了也抓不到画面。）
 
 ### 死因一：枚举显示器时排除了睡眠中的屏
 
@@ -241,12 +242,57 @@ if (!mac->capture) return -1;      // ← 直接让整个服务退出
 先 `IOPMAssertionDeclareUserActivity()` 唤醒，轮询等显示器真的亮起来（最多 3 秒），
 然后再启动抓屏。
 
+### 死因四：一个每秒都在拆掉抓屏的定时器（最隐蔽）
+
+这条是前三条都修好之后**依然连不上**的原因。
+
+```c
+// 上游 mac_shadow_check_displays()，每 1 秒跑一次
+CGGetActiveDisplayList(0, nullptr, &count);     // 数「活动」显示器
+if ((count == mac->common.numMonitors) && ...)  // numMonitors 来自「在线」列表
+    return;
+mac_shadow_displays_changed();                  // 判定「显示器变了」，拆掉重建
+```
+
+**单位对不上**：屏幕一睡，Active 是 0，而 `numMonitors` 还是 1，条件永远不成立。
+于是**每秒执行一次 `mac_capture_free()` + 重建**。
+
+后果非常刁钻：客户端连上时 `ensure_capture()` 刚建好抓屏对象，
+1 秒内就被这个定时器拆掉了，`startCapture` 撞上已释放的图形上下文，
+报 `1003 (kCGErrorInvalidContext)`。日志看起来像是"抓屏本身坏了"，
+真正的原因却是一个完全无关的显示器轮询。
+
+**修法**：改用同一来源（Online）比较数量，并且**显示器睡着时根本不查**。
+
+### 附带发现：显示器 ID 在唤醒瞬间会漂移
+
+实测显示器从睡眠被叫醒时，`CGDirectDisplayID` 会短暂变成另一个值：
+
+```
+10:35:04:605  displays changed: sharing display 26   ← 变成 26
+10:35:05:880  displays changed: sharing display 2    ← 又变回 2
+```
+
+按 ID 比较就会把同一次唤醒误判成"换了显示器"，再触发一次拆建。
+稳定的身份是 `CGDisplayVendorNumber` / `CGDisplayModelNumber`（面板的物理标识），
+用它判断"还是不是同一块屏"。
+
+### 还有一处：抓屏启动没有重试
+
+`mac_capture_new()` 成功 ≠ `mac_capture_start()` 成功。显示器刚醒的那一两秒，
+`startCapture` 会返回 `1003`，因为底层图形上下文还在重建。
+上游一次失败就放弃，客户端直接被踢。
+
+**修法**：new + start 一起重试，最多 20 次 × 300ms。
+重试期间的失败降为 DEBUG 日志（否则正常的重试在日志里看着像崩溃）。
+
 ### 实测验证
 
 ```
 连接前: Active: 0  Asleep: 1   ← 屏幕完全睡眠，服务已在监听
 连接后: Active: 1  Asleep: 0   ← 屏幕被自动唤醒
-客户端: exit status SUCCESS [0]
+客户端: 持续 12 秒不被踢出（timeout 主动结束）
+日志:   displays changed 触发 0 次，无致命 ERROR
 ```
 
 **屏幕熄灭、锁屏状态下，客户端能连进来，并且屏幕会被点亮。**

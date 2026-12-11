@@ -1,0 +1,25 @@
+--- mac_shadow.h.orig
++++ mac_shadow.h
+@@ -48,6 +48,12 @@
+ 	/* the display shared, in global display coordinates (points) */
+ 	CGDirectDisplayID display;
+ 	CGRect bounds;
++	/* 本项目补丁：显示器的物理标识。
++	 * CGDirectDisplayID 不是稳定身份 —— 显示器睡眠/唤醒的瞬间它会漂移
++	 * （本机实测 2 → 26 → 2）。用 vendor/model 才能判断「还是不是同一块屏」，
++	 * 否则每次唤醒都会被当成换了显示器，触发一次不必要的抓屏拆建。 */
++	UINT32 vendor;
++	UINT32 model;
+ 	/* the size of the surface and of the captured frames, in pixels */
+ 	UINT32 width;
+ 	UINT32 height;
+@@ -57,6 +63,9 @@
+ 	 * display is back */
+ 	macCapture *capture;
+ 	macCaptureConfig config;
++	/* 本项目补丁：抓屏是否真的在跑。
++	 * 不能用 capture != nullptr 判断 —— init 阶段就创建了对象但没 start。 */
++	BOOL captureRunning;
+ 	HANDLE lostEvent;
+ 	/* when the displays were last looked at */
+ 	UINT64 displaysChecked;

@@ -1,0 +1,98 @@
+--- mac_capture.m.orig
++++ mac_capture.m
+@@ -274,7 +274,37 @@
+ 			return display;
+ 	}
+ 
+-	WLog_ERR(TAG, "display %" PRIu32 " is not among the ones that can be captured", displayID);
++	/* 本项目补丁：按 ID 找不到时，退一步按物理标识找。
++	 *
++	 * 显示器从睡眠被唤醒的过程中，CGDirectDisplayID 会短暂漂移
++	 * （本机实测 2 → 26 → 2）。此时调用方手里的 displayID 是漂移前的，
++	 * 而 ScreenCaptureKit 报的是漂移后的，ID 对比必然失败。
++	 * 面板的 vendor/model 不会变，用它兜住这一两百毫秒的窗口。 */
++	/* 0 是 CG 用来表示「未知」的值 */
++	const uint32_t vendor = CGDisplayVendorNumber(displayID);
++	const uint32_t model = CGDisplayModelNumber(displayID);
++	if ((vendor != 0) || (model != 0))
++	{
++		for (SCDisplay *display in content.displays)
++		{
++			const uint32_t v = CGDisplayVendorNumber(display.displayID);
++			const uint32_t m = CGDisplayModelNumber(display.displayID);
++			if ((v == vendor) && (m == model) &&
++			    (CGDisplayPixelsWide(display.displayID) == CGDisplayPixelsWide(displayID)))
++			{
++				WLog_INFO(TAG,
++				          "display %" PRIu32 " moved to id %" PRIu32
++				          " while it was waking up; using that one",
++				          displayID, display.displayID);
++				return display;
++			}
++		}
++	}
++
++	/* 这里不打 ERR：调用方会重试，一次失败不是错误，是「还没准备好」。
++	 * 原来打 ERR 导致日志里一条无关紧要的信息看着像是崩溃。 */
++	WLog_DBG(TAG, "display %" PRIu32 " is not in the capturable list yet (%lu present)",
++	         displayID, (unsigned long)content.displays.count);
+ 	return nil;
+ }
+ 
+@@ -368,7 +398,8 @@
+ 	return NULL;
+ }
+ 
+-static BOOL mac_capture_wait(const char *what, void (^call)(void (^)(NSError *)))
++static BOOL mac_capture_wait_ex(const char *what, BOOL quiet_instead_of_error,
++                                void (^call)(void (^)(NSError *)))
+ {
+ 	__block NSError *error = nil;
+ 	__block BOOL answered = NO;
+@@ -384,12 +415,23 @@
+ 	        0 ||
+ 	    !answered || error)
+ 	{
+-		mac_capture_log_error(what, answered ? error : nil);
++		if (quiet_instead_of_error)
++		{
++			WLog_DBG(TAG, "%s: not yet (%s %ld)", what, error ? error.domain.UTF8String : "-",
++			         error ? (long)error.code : 0L);
++		}
++		else
++			mac_capture_log_error(what, answered ? error : nil);
+ 		return FALSE;
+ 	}
+ 	return TRUE;
+ }
+ 
++static BOOL mac_capture_wait(const char *what, void (^call)(void (^)(NSError *)))
++{
++	return mac_capture_wait_ex(what, FALSE, call);
++}
++
+ BOOL mac_capture_start(macCapture *capture)
+ {
+ 	if (!capture || !capture->stream)
+@@ -404,6 +446,21 @@
+ 	return capture->running;
+ }
+ 
++BOOL mac_capture_start_quiet(macCapture *capture)
++{
++	if (!capture || !capture->stream)
++		return FALSE;
++	if (capture->running)
++		return TRUE;
++
++	SCStream *stream = capture->stream;
++	capture->running =
++	    mac_capture_wait_ex("starting the screen capture", TRUE, ^(void (^done)(NSError *)) {
++		    [stream startCaptureWithCompletionHandler:done];
++	    });
++	return capture->running;
++}
++
+ void mac_capture_stop(macCapture *capture)
+ {
+ 	if (!capture || !capture->stream || !capture->running)

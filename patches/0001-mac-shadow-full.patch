@@ -1,6 +1,45 @@
---- mac_shadow.c.orig	2026-12-10 02:38:35
-+++ mac_shadow.c	2026-12-11 09:14:08
-@@ -184,16 +184,56 @@
+--- mac_shadow.c.orig
++++ mac_shadow.c
+@@ -17,8 +17,10 @@
+  * limitations under the License.
+  */
+ 
++#include <errno.h>
+ #include <math.h>
+ #include <pwd.h>
++#include <stdlib.h>
+ #include <unistd.h>
+ 
+ #include <winpr/assert.h>
+@@ -48,6 +50,27 @@
+ 
+ /* Frames per second asked from ScreenCaptureKit at most */
+ #define MAC_SHADOW_FPS 30
++/* upper bound accepted from FREERDP_SHADOW_FPS: the display cannot show more */
++#define MAC_SHADOW_FPS_MAX 240
++
++/* The capture rate is a property of the subsystem, not of a client: take it from
++ * the environment so a 4K display can be shared above the 30 fps default. */
++static UINT32 mac_shadow_fps(void)
++{
++	// NOLINTNEXTLINE(concurrency-mt-unsafe)
++	const char* env = getenv("FREERDP_SHADOW_FPS");
++	if (env && (env[0] != '\0'))
++	{
++		char* end = nullptr;
++		errno = 0;
++		const unsigned long value = strtoul(env, &end, 10);
++		if ((errno == 0) && end && (*end == '\0') && (value >= 1) &&
++		    (value <= MAC_SHADOW_FPS_MAX))
++			return (UINT32)value;
++		WLog_WARN(TAG, "FREERDP_SHADOW_FPS=%s ignored: 1 to %d", env, MAC_SHADOW_FPS_MAX);
++	}
++	return MAC_SHADOW_FPS;
++}
+ /* how often to look for the display again after the stream ended */
+ #define MAC_SHADOW_RESTART_MS 1000
+ /* how often to look at the displays: a reconfiguration callback only reaches a
+@@ -161,16 +184,56 @@
  	CGDirectDisplayID active[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
  	uint32_t count = 0;
  
@@ -59,7 +98,7 @@
  		minX = MIN(minX, rect.origin.x);
  		minY = MIN(minY, rect.origin.y);
  	}
-@@ -201,7 +241,17 @@
+@@ -178,7 +241,17 @@
  	const CGDirectDisplayID mainDisplay = CGMainDisplayID();
  	for (uint32_t x = 0; x < count; x++)
  	{
@@ -78,7 +117,7 @@
  		MONITOR_DEF* monitor = &monitors[x];
  		monitor->left = (INT32)(rect.origin.x - minX);
  		monitor->top = (INT32)(rect.origin.y - minY);
-@@ -642,6 +692,10 @@
+@@ -619,6 +692,10 @@
  {
  	macShadowSubsystem* mac = (macShadowSubsystem*)context;
  	WINPR_ASSERT(mac);
@@ -89,7 +128,7 @@
  
  	/* the subsystem thread makes a new stream once the display is back */
  	(void)SetEvent(mac->lostEvent);
-@@ -1259,15 +1313,36 @@
+@@ -1236,27 +1313,48 @@
  	if (message->Free)
  		message->Free(message);
  }
@@ -98,6 +137,8 @@
 + * 显示器是否就绪 / 唤醒显示器：capture_restart 与 ensure_capture 都要用。 */
 +static BOOL mac_shadow_display_ready(macShadowSubsystem* mac);
 +static BOOL mac_shadow_wake_display(macShadowSubsystem* mac);
++/* 建 capture 并 start（带重试）。capture_restart 与 ensure_capture 共用。 */
++static BOOL mac_shadow_capture_open(macShadowSubsystem* mac);
  
  /* Replaces the stream that ended with a new one. It fails while there is no
   * display to capture (the display is off, the lid is closed). */
@@ -114,33 +155,127 @@
 +	if (!wanted)
  		return FALSE;
  
+-	mac_capture_free(mac->capture);
+-	mac->capture = mac_capture_new(&mac->config);
+-	if (!mac->capture)
+-		return FALSE;
+-
+-	if (!mac_capture_start(mac->capture))
 +	/* 显示器在做睡眠/唤醒切换，或已经睡下去：
 +	 * 有客户端在等就把它叫醒，没客户端就静默返回 —— 后者是正常待机，不该有副作用。 */
 +	if (!mac_shadow_display_ready(mac))
-+	{
+ 	{
+-		mac_capture_free(mac->capture);
+-		mac->capture = nullptr;
+-		return FALSE;
 +		EnterCriticalSection(&mac->clientLock);
 +		const BOOL waiting = (mac->clients > 0);
 +		LeaveCriticalSection(&mac->clientLock);
 +		if (!waiting || !mac_shadow_wake_display(mac))
 +			return FALSE;
-+	}
-+
- 	mac_capture_free(mac->capture);
- 	mac->capture = mac_capture_new(&mac->config);
- 	if (!mac->capture)
-@@ -1277,8 +1352,11 @@
- 	{
- 		mac_capture_free(mac->capture);
- 		mac->capture = nullptr;
-+		mac->captureRunning = FALSE;
- 		return FALSE;
  	}
-+
-+	mac->captureRunning = TRUE;
  
++	mac_capture_free(mac->capture);
++	mac->capture = nullptr;
++	mac->captureRunning = FALSE;
++
++	/* 这里也要重试：显示器刚醒时 startCapture 会短暂失败。
++	 * 上游直接 new + start，一次失败就放弃，于是要等下一个 1 秒周期才有机会，
++	 * 期间客户端看到的是黑屏。 */
++	if (!mac_shadow_capture_open(mac))
++		return FALSE;
++
  	/* the clients get the whole screen again with the first frame */
  	mac_shadow_refresh(mac);
-@@ -1587,9 +1665,25 @@
+ 	return TRUE;
+@@ -1322,6 +1420,8 @@
+ 	mac_shadow_set_virtual_screen(subsystem, count);
+ 	mac->display = ids[selected];
+ 	mac->bounds = bounds[selected];
++	mac->vendor = CGDisplayVendorNumber(ids[selected]);
++	mac->model = CGDisplayModelNumber(ids[selected]);
+ 	mac->width = width;
+ 	mac->height = height;
+ 	mac->config.display = mac->display;
+@@ -1353,12 +1453,57 @@
+ 		return;
+ 	mac->displaysChecked = now;
+ 
++	/* 本项目补丁：这里原来是整个「熄屏连不上」的隐形主因。
++	 *
++	 * 上游写法：
++	 *     CGGetActiveDisplayList(0, nullptr, &count);
++	 *     if ((count == mac->common.numMonitors) && bounds 没变) return;
++	 *     mac_shadow_displays_changed();
++	 *
++	 * 两个致命问题：
++	 *
++	 * 1. **单位对不上**：numMonitors 来自 mac_shadow_list_displays()，那是
++	 *    Online 列表（含睡眠屏）。这里却数 Active 列表。显示器一睡觉，
++	 *    Active 就是 0、numMonitors 还是 1，条件永远不成立 → **每秒都判定
++	 *    「显示器变了」**，于是每秒 mac_capture_free() + 重建一次。
++	 *    ensure_capture 刚建好的 capture 会在 1 秒内被这个线程拆掉，
++	 *    startCapture 撞上已释放的上下文 → 1003 (kCGErrorInvalidContext)。
++	 *    这就是「显示器明明醒了却报 Start stream failed」的真相。
++	 *
++	 * 2. **ID 会在唤醒过程中漂移**：实测显示器从睡眠被叫醒的瞬间
++	 *    CGDirectDisplayID 会短暂变成另一个值（本机 2 → 26 → 2）。
++	 *    按 ID 比较就会把「同一次唤醒」误判成「换了一块屏」，
++	 *    进而再触发一次拆建。真正稳定的身份是 vendor/model/serial。
++	 *
++	 * 所以这里改成：只用 Online 列表（和 numMonitors 同源）判断数量，
++	 * 用物理标识 + 逻辑尺寸判断是不是同一块屏，且**显示器在睡眠时根本不查**。 */
++
++	/* 屏幕睡着的时候不做任何检测：这是正常待机，没有任何「变化」可言，
++	 * 而所有基于 Active 的判断在这个状态下都是错的。 */
++	if (CGDisplayIsAsleep(mac->display) || !CGDisplayIsActive(mac->display))
++		return;
++
+ 	uint32_t count = 0;
++	if (CGGetOnlineDisplayList(0, nullptr, &count) != kCGErrorSuccess)
++		return;
++	if (count != mac->common.numMonitors)
++	{
++		mac_shadow_displays_changed(mac, lost);
++		return;
++	}
++
+ 	const CGRect bounds = CGDisplayBounds(mac->display);
+-	if ((CGGetActiveDisplayList(0, nullptr, &count) != kCGErrorSuccess) ||
+-	    ((count == mac->common.numMonitors) && CGRectEqualToRect(bounds, mac->bounds)))
++	if (CGRectEqualToRect(bounds, mac->bounds))
+ 		return;
+ 
++	/* 尺寸确实变了，还要排除「ID 漂移但仍是同一块屏」的假变化 */
++	const UINT32 vendor = CGDisplayVendorNumber(mac->display);
++	const UINT32 model = CGDisplayModelNumber(mac->display);
++	if ((vendor == mac->vendor) && (model == mac->model) &&
++	    (bounds.size.width == mac->bounds.size.width) &&
++	    (bounds.size.height == mac->bounds.size.height))
++		return;
++
+ 	mac_shadow_displays_changed(mac, lost);
+ }
+ 
+@@ -1500,6 +1645,8 @@
+ 	const MONITOR_DEF* monitor = &subsystem->monitors[subsystem->selectedMonitor];
+ 	mac->display = ids[subsystem->selectedMonitor];
+ 	mac->bounds = bounds[subsystem->selectedMonitor];
++	mac->vendor = CGDisplayVendorNumber(ids[subsystem->selectedMonitor]);
++	mac->model = CGDisplayModelNumber(ids[subsystem->selectedMonitor]);
+ 	/* the surface has the size of the display in points: on a Retina display
+ 	 * ScreenCaptureKit scales the picture down to it */
+ 	mac->width = (UINT32)(monitor->right - monitor->left + 1);
+@@ -1552,7 +1699,7 @@
+ 	const macCaptureConfig config = { .display = mac->display,
+ 		                              .width = mac->width,
+ 		                              .height = mac->height,
+-		                              .fps = MAC_SHADOW_FPS,
++		                              .fps = mac_shadow_fps(),
+ 		                              /* the clients draw the cursor */
+ 		                              .showCursor = FALSE,
+ 		                              .audio = audio,
+@@ -1564,9 +1711,25 @@
  		                              .context = mac };
  	mac->config = config;
  
@@ -167,10 +302,11 @@
  
  	/* without it the rest works: the clients simply get no clipboard channel */
  	mac->clipboard = mac_clipboard_new(subsystem->server);
-@@ -1724,12 +1818,173 @@
+@@ -1700,13 +1863,194 @@
+ 
  /* A connected client keeps the display awake: when it turns off there is
   * nothing left to capture. The first client also wakes it, if it slept. */
- WINPR_ATTR_NODISCARD
++WINPR_ATTR_NODISCARD
 +
 +/* ----------------------------------------------------------------------------
 + * 抓屏按需启动（本项目补丁，非上游代码）
@@ -259,7 +395,54 @@
 +	return mac_shadow_display_ready(mac);
 +}
 +
++/* 说明：这两个常量上面已定义过 WAKE_WAIT。
++	 * 抓屏启动要比「拿显示器对象」更耐心：实测显示器刚醒的那一两秒，
++	 * SCStream 的 startCapture 会返回 1003 (kCGErrorInvalidContext)，
++	 * 因为底层图形上下文还在重建。重试窗口必须覆盖这个过程。 */
++#define MAC_SHADOW_START_RETRY 20
++#define MAC_SHADOW_START_RETRY_MS 300
++
++/* 建 capture 对象并 start 出完整的流，带重试。
++	 * 任何一步失败都整体重来（对象建好了但 start 不了，那个对象也不能复用）。 */
 +WINPR_ATTR_NODISCARD
++static BOOL mac_shadow_capture_open(macShadowSubsystem* mac)
++{
++	for (UINT32 attempt = 0; attempt < MAC_SHADOW_START_RETRY; attempt++)
++	{
++		if (attempt > 0)
++			Sleep(MAC_SHADOW_START_RETRY_MS);
++
++		if (!mac->capture)
++		{
++			mac->capture = mac_capture_new(&mac->config);
++			if (!mac->capture)
++			{
++				/* 显示器还不在 SCShareableContent 里，下一轮再来 */
++				WLog_INFO(TAG, "the display is not ready for capture yet (attempt %" PRIu32 ")",
++				          attempt + 1);
++				continue;
++			}
++		}
++
++		if (mac_capture_start_quiet(mac->capture))
++		{
++			mac->captureRunning = TRUE;
++			if (attempt > 0)
++				WLog_INFO(TAG, "the capture started after %" PRIu32 " attempts", attempt + 1);
++			return TRUE;
++		}
++
++		/* 建好了但起不来：这个流已经没用了，必须丢掉重来 */
++		mac_capture_free(mac->capture);
++		mac->capture = nullptr;
++		mac->captureRunning = FALSE;
++	}
++
++	WLog_ERR(TAG, "cannot start the capture after %d attempts", MAC_SHADOW_START_RETRY);
++	return FALSE;
++}
++
+ WINPR_ATTR_NODISCARD
 +static BOOL mac_shadow_ensure_capture(macShadowSubsystem* mac)
 +{
 +	if (mac->captureRunning && mac->capture)
@@ -273,38 +456,11 @@
 +		return FALSE;
 +	}
 +
-+	/* init 阶段已经建过对象；若没有（例如上次释放过）就重建一个。
-+	 *
-+	 * 这里要重试：显示器刚被唤醒的那一刻，CGDisplayIsActive() 已经返回真，
-+	 * 但 ScreenCaptureKit 的可抓取列表（SCShareableContent）还没刷新，
-+	 * mac_capture_new() 会拿不到这块屏。实测需要几十到几百毫秒。
-+	 * 不重试的话，第一次连接会失败，用户得再连一次才行。 */
-+	if (!mac->capture)
-+	{
-+		for (UINT32 attempt = 0; attempt < MAC_SHADOW_CAPTURE_RETRY; attempt++)
-+		{
-+			mac->capture = mac_capture_new(&mac->config);
-+			if (mac->capture)
-+				break;
-+			Sleep(MAC_SHADOW_CAPTURE_RETRY_MS);
-+		}
-+		if (!mac->capture)
-+		{
-+			WLog_ERR(TAG, "cannot create the capture after %d attempts", MAC_SHADOW_CAPTURE_RETRY);
-+			return FALSE;
-+		}
-+	}
-+
-+	if (!mac_capture_start(mac->capture))
-+	{
-+		mac_capture_free(mac->capture);
-+		mac->capture = nullptr;
-+		mac->captureRunning = FALSE;
-+		WLog_ERR(TAG, "cannot start the capture");
++	/* 唤醒之后别急着单独判断 CGDisplayIsActive —— 它可能一开始就是真，
++	 * 真正没就绪的是 ScreenCaptureKit 那一层。统一交给 capture_open 轮询。 */
++	if (!mac_shadow_capture_open(mac))
 +		return FALSE;
-+	}
 +
-+	mac->captureRunning = TRUE;
 +	WLog_INFO(TAG, "capture started: a client is connected");
 +	return TRUE;
 +}
@@ -341,7 +497,7 @@
  	/* the client is remembered, not only counted: mayInteract can change until it
  	 * leaves, and the disconnect must undo exactly what is done here */
  	if (mac->resize && client->mayInteract)
-@@ -1778,11 +2033,19 @@
+@@ -1755,11 +2099,19 @@
  	WINPR_ASSERT(client);
  
  	BOOL restore = FALSE;
@@ -364,7 +520,7 @@
  	}
  	if (mac->resize)
  	{
-@@ -1799,6 +2062,11 @@
+@@ -1776,6 +2128,11 @@
  	}
  	LeaveCriticalSection(&mac->clientLock);
  
@@ -376,7 +532,7 @@
  	if (restore && !MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_RESTORE_MODE,
  	                                  nullptr, nullptr))
  		WLog_WARN(TAG, "cannot ask for the display's own mode");
-@@ -1820,11 +2088,12 @@
+@@ -1797,11 +2154,12 @@
  		return -1;
  	}
  
