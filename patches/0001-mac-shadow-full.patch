@@ -1,5 +1,5 @@
---- server/shadow/Mac/mac_shadow.c
-+++ server/shadow/Mac/mac_shadow.c
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
 @@ -17,8 +17,10 @@
   * limitations under the License.
   */
@@ -39,7 +39,42 @@
  /* how often to look for the display again after the stream ended */
  #define MAC_SHADOW_RESTART_MS 1000
  /* how often to look at the displays: a reconfiguration callback only reaches a
-@@ -73,6 +96,15 @@
+@@ -59,6 +82,34 @@
+  * what the server sees by a round trip, and would jump back */
+ #define MAC_SHADOW_CURSOR_MS 30
+ #define MAC_SHADOW_CURSOR_QUIET_MS 500
++/* 本项目修复（v2.5）：回传位置时，往回收的幅度超过这么多**客户像素**才认为是
++ * 「光标真的被别的东西移回去了」（比如另一个应用 warp、触控板、自动化脚本），
++ * 低于这个值的都是往返延迟造成的假象，发出去只会让客户端的指针闪一下。 */
++#define MAC_SHADOW_CURSOR_JUMP 64
++/* 本项目修复（v2.5）：两次「投给系统」的移动事件之间至少隔这么久。
++ *
++ * 客户端不是匀速发鼠标的，它把事件攒起来一次发：Windows 侧实测 93% 的事件
++ * 间隔是 0ms、95% 挤在突发串里、最长一串 295 个。以前每个事件都立刻
++ * CGEventPost 给系统，结果是一次突发就把系统事件队列灌满（CGEventPost 是
++ * 异步的，800 个零间隔事件要 ~200ms 才排空），光标追不上，中途还会出现
++ * 「往回走」的瞬时错位 —— 实测 21,025 条日志里光标倒退 28 次，中位 52 点、
++ * 最大 614 点，那就是用户看到的「快移动回弹」。
++ *
++ * 改成只保留最新的点、按这个节奏投递：一次投递就把光标带到最新位置，
++ * 用户停手后剩的时间不超过这个值，而中间被丢掉的点本来就没人看得见。
++ *
++ * 本项目修复（v2.5c）：8ms 在实测里仍有可感知的滞后 —— 客户端成批发送
++ * 时速度可达 74.8 点/ms（291 个事件 5ms 走完 374 点），8ms 窗口理论滞后
++ * 598 点（屏高的 55%）。实测滞后中位 32 点、24% 超过 100 点。
++ *
++ * 关键前提变了：回弹问题已由「回传用客户端要求点」独立解决（实测 95/95
++ * 精确一致），节流不再是防回弹的手段，只用来防「灌满系统事件队列」。
++ * 那个问题的阈值是每 200µs 一个事件（5000Hz），所以窗口可以大幅收紧。
++ *
++ * 2ms ≈ 500Hz，仍远低于积压阈值，而滞后降到 8ms 的四分之一：
++ *   8ms → 598 点(55%)  4ms → 299 点(28%)  2ms → 150 点(14%)
++ * 配合 pointerEvent 唤醒（不再等轮询超时），实际滞后还能再低。 */
++#define MAC_SHADOW_MOUSE_MS 2
+ /* the largest cursor sent, in points */
+ #define MAC_SHADOW_CURSOR_MAX 96
+ /* how often to read the Accessibility pointer size again */
+@@ -73,6 +124,15 @@
  /* how long a client that connects waits for the display to take its size, so that
   * it starts with that size instead of being resized right after */
  #define MAC_SHADOW_RESIZE_WAIT_MS 3000
@@ -55,7 +90,7 @@
  
  /* messages to the subsystem thread: a client size (wParam x lParam, the request
   * number as context), and the display back to its own mode */
-@@ -161,16 +193,56 @@
+@@ -161,16 +221,56 @@
  	CGDirectDisplayID active[MAC_SHADOW_MAX_DISPLAYS] = WINPR_C_ARRAY_INIT;
  	uint32_t count = 0;
  
@@ -114,7 +149,7 @@
  		minX = MIN(minX, rect.origin.x);
  		minY = MIN(minY, rect.origin.y);
  	}
-@@ -178,7 +250,17 @@
+@@ -178,7 +278,17 @@
  	const CGDirectDisplayID mainDisplay = CGMainDisplayID();
  	for (uint32_t x = 0; x < count; x++)
  	{
@@ -133,7 +168,7 @@
  		MONITOR_DEF* monitor = &monitors[x];
  		monitor->left = (INT32)(rect.origin.x - minX);
  		monitor->top = (INT32)(rect.origin.y - minY);
-@@ -315,15 +397,81 @@
+@@ -315,18 +425,93 @@
  	return mac_shadow_post(event);
  }
  
@@ -197,8 +232,8 @@
 +	py = MIN(MAX(py, mac->bounds.origin.y),
 +	         mac->bounds.origin.y + MAX(mac->bounds.size.height - 1.0, 0.0));
 +	return CGPointMake(px, py);
- }
- 
++}
++
 +/* 客户端会话桌面的尺寸（客户端指针坐标用的就是这套坐标系）。
 + * 拿不到时返回 0，调用方退回 surface 尺寸。 */
 +static void mac_shadow_client_size(const rdpShadowClient* client, UINT32* width, UINT32* height)
@@ -215,15 +250,28 @@
 +		*width = w;
 +		*height = h;
 +	}
-+}
-+
+ }
+ 
  static BOOL mac_shadow_mouse_event(macShadowSubsystem* mac, CGEventType type, CGPoint point,
                                     CGMouseButton button, int64_t clicks)
  {
-@@ -337,6 +485,27 @@
++	/* 所有带位置的鼠标事件都从这里出去（移动、拖动、按键），
++	 * 所以 pointerPosted 在这里更新最稳妥：它的语义是「最后一次投给系统的
++	 * 点」，光标回传报的就是它（见 mac_shadow.h）。放在这里，合并节流时才
++	 * 不会把「还没投出去的待投点」当成已投点报给客户端。 */
++	EnterCriticalSection(&mac->clientLock);
++	mac->pointerPosted = point;
++	mac->pointerPostedValid = TRUE;
++	LeaveCriticalSection(&mac->clientLock);
++
+ 	CGEventRef event = CGEventCreateMouseEvent(nullptr, type, point, button);
+ 	if (!event)
+ 		return FALSE;
+@@ -337,10 +522,36 @@
  	return mac_shadow_post(event);
  }
  
+-static BOOL mac_shadow_mouse_move(macShadowSubsystem* mac, CGPoint point)
 +/* 本项目诊断（FREERDP_SHADOW_MAC_POINTER_LOG=1）：
 + * 「远程鼠标不跟手、快速甩动后指针落点偏了」的取证。
 + *
@@ -234,7 +282,7 @@
 + *   4. 服务端回传给客户端的位置 (pointerX) —— 与客户端自己维护的位置打架
 + * 四个值打在同一行，一对照就知道断在哪一环。默认关闭，不影响正常使用。 */
 +static BOOL mac_shadow_pointer_log(void)
-+{
+ {
 +	static int enabled = -1; /* -1 = 还没读过环境变量 */
 +	if (enabled < 0)
 +	{
@@ -245,10 +293,132 @@
 +	return enabled == 1;
 +}
 +
- static BOOL mac_shadow_mouse_move(macShadowSubsystem* mac, CGPoint point)
- {
++/* 真正把点投给系统。拖动时用 xxxMouseDragged，纯移动用 MouseMoved。
++ * 这里是「移动/拖动」唯一的投递出口，所以 lastMousePost 也在这里更新 ——
++ * 合并节流靠它判断「距上次投递过了多久」。早先只在 flush 里更新它，
++ * 结果立即投递这条路上时间戳永远是 0，`now - 0 >= 8` 恒真，
++ * 每个事件都立刻投，节流形同不存在。 */
++static BOOL mac_shadow_mouse_post(macShadowSubsystem* mac, CGPoint point)
++{
  	EnterCriticalSection(&mac->clientLock);
-@@ -440,12 +609,45 @@
+-	mac->pointerInput = GetTickCount64();
++	mac->lastMousePost = GetTickCount64();
+ 	LeaveCriticalSection(&mac->clientLock);
+ 
+ 	/* with a button held the move is a drag, as macOS expects it */
+@@ -356,8 +567,96 @@
+ 			                              (CGMouseButton)button, 0);
+ 	}
+ 	return mac_shadow_mouse_event(mac, kCGEventMouseMoved, point, kCGMouseButtonLeft, 0);
++}
++
++static BOOL mac_shadow_mouse_move(macShadowSubsystem* mac, CGPoint point)
++{
++	/* 本项目修复（v2.5）：客户端把鼠标事件攒成突发串一次发（实测 93% 的事件
++	 * 间隔是 0ms、95% 挤在突发里、最长一串 295 个）。每个事件都立刻
++	 * CGEventPost 会把系统队列灌满（异步投递，800 个零间隔事件要 ~200ms 才
++	 * 排空），光标追不上，中途还会倒退 —— 就是「快移动回弹」。
++	 *
++	 * 所以：纯移动只在队列里留最新的一个点，由子系统线程按
++	 * MAC_SHADOW_MOUSE_MS 的节奏投递；拖动（有按钮按下）不能丢中间点，
++	 * 画图/选字依赖轨迹，仍然逐点投。 */
++	const BOOL drag = (mac->buttonsDown != 0);
++	const UINT64 now = GetTickCount64();
++
++	EnterCriticalSection(&mac->clientLock);
++	mac->pointerInput = now;
++	mac->pointerDragMode = drag;
++	LeaveCriticalSection(&mac->clientLock);
++
++	if (drag)
++	{
++		EnterCriticalSection(&mac->clientLock);
++		mac->pointerPendingValid = FALSE; /* 拖动逐点投，不攒 */
++		LeaveCriticalSection(&mac->clientLock);
++		return mac_shadow_mouse_post(mac, point);
++	}
++
++	EnterCriticalSection(&mac->clientLock);
++	mac->pointerPending = point;
++	mac->pointerPendingValid = TRUE;
++	const UINT64 last = mac->lastMousePost;
++	LeaveCriticalSection(&mac->clientLock);
++
++	/* 距上次投递已经够久：立刻投，让光标马上跟上（慢速移动走这条） */
++	if ((last == 0) || ((INT64)now - (INT64)last >= (INT64)MAC_SHADOW_MOUSE_MS))
++		return mac_shadow_mouse_post(mac, point);
++
++	/* 否则只更新待投递点，等子系统线程来投。返回 TRUE：事件不算失败，
++	 * 只是被合并了 —— 返回 FALSE 会让上层当成错误。 */
++	/* 本项目修复（v2.5c）：马上叫醒子系统线程。它此刻可能正阻塞在
++	 * WaitForMultipleObjects 上等 4ms 超时，白白多出半个窗口的延迟。
++	 * 置位后它立刻醒来、检查窗口是否到期，然后投递。 */
++	(void)SetEvent(mac->pointerEvent);
++	return TRUE;
++}
++
++/* 子系统线程按节奏把攒下的最新点投出去。
++ * 返回还需要等多久（毫秒）窗口才到期，0 表示已经投了或无事可做。
++ * 主循环用它收紧下一次等待，而不是盲目睡满整个 timeout。
++ *
++ * 本项目修复（v2.5e）：窗口到期后必须把**最后一个点**投出去。
++ * 之前 flush 只在「窗口已到期」时投，而窗口到期的那一刻恰好没有新事件
++ * 进来时，触发 flush 的只有 30ms 的 cursor_update 周期 —— 于是停手后
++ * 最后一个点最多要多等 30ms 才落到系统光标上，用户感觉「停下时略微延迟」。
++ * 现在 pointerEvent 会在每次攒点后唤醒主循环，且 flush 返回精确剩余时间，
++ * 到点就投，停手后的收尾延迟降到 ≤2ms。 */
++static DWORD mac_shadow_mouse_flush(macShadowSubsystem* mac, UINT64 now)
++{
++	EnterCriticalSection(&mac->clientLock);
++	const BOOL pending = mac->pointerPendingValid;
++	const CGPoint point = mac->pointerPending;
++	const UINT64 last = mac->lastMousePost;
++	const UINT32 down = mac->buttonsDown;
++	LeaveCriticalSection(&mac->clientLock);
++
++	if (!pending || (down != 0))
++		return 0;
++
++	/* 用 signed 差值：last 由网络线程写，now 是本轮取的，可能出现 last > now */
++	const INT64 since = (INT64)now - (INT64)last;
++	if (since < (INT64)MAC_SHADOW_MOUSE_MS)
++		return (DWORD)((INT64)MAC_SHADOW_MOUSE_MS - since); /* 还差这么多 */
++
++	EnterCriticalSection(&mac->clientLock);
++	mac->pointerPendingValid = FALSE;
++	LeaveCriticalSection(&mac->clientLock);
++
++	(void)mac_shadow_mouse_post(mac, point);
++	return 0;
+ }
+ 
++static BOOL mac_shadow_mouse_pending(macShadowSubsystem* mac)
++{
++	EnterCriticalSection(&mac->clientLock);
++	const BOOL pending = mac->pointerPendingValid;
++	LeaveCriticalSection(&mac->clientLock);
++	return pending;
++}
++
+ static BOOL mac_shadow_mouse_button(macShadowSubsystem* mac, CGMouseButton button, BOOL down,
+                                     CGPoint point)
+ {
+@@ -376,6 +675,14 @@
+ 			break;
+ 	}
+ 
++	/* 本项目修复（v2.5）：按键事件自己带着坐标，而且是「当前最新」的那个点。
++	 * 所以按下前/抬起后都要把攒着的待投点丢掉，否则那个**更旧**的点会在
++	 * 之后的 flush 里被投出去，光标就回到按键之前的位置 —— 一次点击后
++	 * 指针轻微一跳就是它。 */
++	EnterCriticalSection(&mac->clientLock);
++	mac->pointerPendingValid = FALSE;
++	LeaveCriticalSection(&mac->clientLock);
++
+ 	/* macOS counts clicks from the click state of the event itself: without
+ 	 * it a double click is two single clicks. */
+ 	if (down)
+@@ -440,12 +747,45 @@
  	if (flags & PTR_FLAGS_HWHEEL)
  		return mac_shadow_mouse_wheel(mac, flags, TRUE);
  
@@ -295,7 +465,7 @@
  	}
  
  	const BOOL down = (flags & PTR_FLAGS_DOWN) ? TRUE : FALSE;
-@@ -469,7 +671,11 @@
+@@ -469,7 +809,11 @@
  	if (!subsystem || !client)
  		return FALSE;
  
@@ -308,7 +478,7 @@
  
  	if (flags & PTR_FLAGS_MOVE)
  	{
-@@ -543,13 +749,49 @@
+@@ -543,13 +887,49 @@
                                         WINPR_ATTR_UNUSED rdpShadowClient* client, const char* user,
                                         WINPR_ATTR_UNUSED const char* domain, const char* password)
  {
@@ -360,7 +530,7 @@
  		         (owner && owner->pw_name) ? owner->pw_name : "?");
  		return -1;
  	}
-@@ -619,6 +861,10 @@
+@@ -619,6 +999,10 @@
  {
  	macShadowSubsystem* mac = (macShadowSubsystem*)context;
  	WINPR_ASSERT(mac);
@@ -371,28 +541,129 @@
  
  	/* the subsystem thread makes a new stream once the display is back */
  	(void)SetEvent(mac->lostEvent);
-@@ -921,11 +1167,15 @@
- 	const CGPoint where = CGEventGetLocation(event);
- 	CFRelease(event);
+@@ -911,29 +1295,108 @@
+ {
+ 	EnterCriticalSection(&mac->clientLock);
+ 	const UINT64 input = mac->pointerInput;
++	const BOOL postedValid = mac->pointerPostedValid;
++	const CGPoint posted = mac->pointerPosted;
++	const BOOL pendingValid = mac->pointerPendingValid;
++	const CGPoint pending = mac->pointerPending;
+ 	LeaveCriticalSection(&mac->clientLock);
+-	if (now - input < MAC_SHADOW_CURSOR_QUIET_MS)
+-		return;
+ 
+-	CGEventRef event = CGEventCreate(nullptr);
+-	if (!event)
++	/* 只把「客户端**没有**在动」时的光标位置回传给客户端。
++	 *
++	 * 客户端自己画指针：它按自己发出去的坐标画，所以它的指针永远在
++	 * 服务端前面一个往返。这种情况下服务端**任何**位置回传都是往回拉。
++	 *
++	 * 位置回传唯一有意义的场景是：客户端没在动，但光标被别的东西挪了
++	 * （触控板、自动化脚本、别的应用 warp 光标、显示器重排）。所以判据
++	 * 就是「客户端停手多久了」，而不是「服务端算出来的位置差多少」。
++	 *
++	 * 本项目修复（v2.5d）：这道判断原来会被无符号回绕击穿。
++	 *   now 是本轮循环开头取的，pointerInput 是网络线程随时写的。
++	 *   本轮里要跑 check_displays / flush / cursor_update 一堆活，
++	 *   完全可能 input > now。此时 now - input 回绕成一个巨大的数，
++	 *   `now - input < 500` 恒为假 → 静默期当场失效 → 立刻发回传。
++	 *   实测 483 次回传里 453 次都在 500ms 内（中位 1ms、210 次是 0ms），
++	 *   静默期实际上从未生效过。这就是「某时刻还会回弹」的来源。
++	 *
++	 * 写成 `idle < QUIET` 的整体判断（而不是先判 idle>=0）：
++	 *   idle 为负说明 input 比 now 还新 —— 客户端正在动，同样必须拦下。
++	 *   一个 signed 比较就把「刚动过」和「时间戳比我还新」都盖住了。 */
++	const INT64 idle = (INT64)now - (INT64)input;
++	if (idle < (INT64)MAC_SHADOW_CURSOR_QUIET_MS)
+ 		return;
+-	const CGPoint where = CGEventGetLocation(event);
+-	CFRelease(event);
  
 -	/* from global points to the surface, as mac_shadow_point the other way */
 -	const CGFloat x =
 -	    (where.x - mac->bounds.origin.x) * (CGFloat)mac->width / mac->bounds.size.width;
 -	const CGFloat y =
 -	    (where.y - mac->bounds.origin.y) * (CGFloat)mac->height / mac->bounds.size.height;
-+	/* from global points to the surface, as mac_shadow_point the other way:
-+	 * 先算出在画面区域里的相对位置，再加上黑边偏移 —— 画面等比缩放居中，
-+	 * 黑边那块没有画面，光标永远不会落在那里 */
+-	const UINT32 xPos = (UINT32)MIN(MAX(x, 0.0), (CGFloat)mac->width - 1.0);
+-	const UINT32 yPos = (UINT32)MIN(MAX(y, 0.0), (CGFloat)mac->height - 1.0);
++	/* 本项目修复（v2.5b）：回传位置用「客户端最后一次**要求**的点」，
++	 * 不是「最后一次**投出去**的点」。
++	 *
++	 * v2.5 加了合并节流之后，这两者会不一样：最新点可能还躺在
++	 * pointerPending 里没投出去。此时用 pointerPosted 回传，发出去的是
++	 * 落后好几个点的旧位置 —— 客户端刚画到 4，服务端报 3，它就闪回 3。
++	 * 实测 36,245 个移动事件只发了 175 次位置包，最长连续 782 个事件没发，
++	 * 每次发都是「旧位置」，这就是「明显回退一截」。
++	 *
++	 * pointerPending 每次输入都会更新（不管有没有投递），所以它就是
++	 * 客户端此刻光标所在的位置。用它换算回去，发出去的位置与客户端当前
++	 * 位置一致，客户端不会动 —— 回传就只承担「纠正外部 warp」的职责了。 */
++	CGPoint where;
++	if (pendingValid) /* 有待投点：那就是客户端最后要求的位置 */
++	{
++		where = pending;
++	}
++	else if (postedValid) /* 已全部投递：投出去的就是客户端要求的位置 */
++	{
++		where = posted;
++	}
++	else
++	{
++		CGEventRef event = CGEventCreate(nullptr);
++		if (!event)
++			return;
++		where = CGEventGetLocation(event);
++		CFRelease(event);
++	}
++
++	/* from global points to the client's desktop, the reverse of mac_shadow_point:
++	 * 先按画面区域的比例算出画面内的相对位置，再加上黑边偏移。
++	 *
++	 * 本项目修复（v2.4）：反算的终点是**客户端的桌面坐标**，不是 surface 的。
++	 * 客户端发坐标用它自己的会话坐标系，回传也必须用它，否则两边对不上同一套
++	 * 尺子 —— surface 与客户端尺寸不等时，回传的位置会被客户端理解成别处。 */
 +	const CGFloat cw = (CGFloat)MAX(mac->contentWidth, (UINT32)1);
 +	const CGFloat ch = (CGFloat)MAX(mac->contentHeight, (UINT32)1);
-+	const CGFloat x = (CGFloat)mac->contentLeft +
-+	                  (where.x - mac->bounds.origin.x) * cw / MAX(mac->bounds.size.width, 1.0);
-+	const CGFloat y = (CGFloat)mac->contentTop +
-+	                  (where.y - mac->bounds.origin.y) * ch / MAX(mac->bounds.size.height, 1.0);
- 	const UINT32 xPos = (UINT32)MIN(MAX(x, 0.0), (CGFloat)mac->width - 1.0);
- 	const UINT32 yPos = (UINT32)MIN(MAX(y, 0.0), (CGFloat)mac->height - 1.0);
++	const CGFloat inPicX = (where.x - mac->bounds.origin.x) * cw / MAX(mac->bounds.size.width, 1.0);
++	const CGFloat inPicY = (where.y - mac->bounds.origin.y) * ch / MAX(mac->bounds.size.height, 1.0);
++
++	/* 画面内坐标 → 客户端坐标空间（kx 的逆运算）。宽度取不到时按 1 处理，
++	 * 也就退化成 v2.3 的行为。 */
++	const CGFloat dstW = (CGFloat)MAX(mac->width, (UINT32)1);
++	const CGFloat dstH = (CGFloat)MAX(mac->height, (UINT32)1);
++
++	const CGFloat x = (CGFloat)mac->contentLeft + inPicX * MAX(dstW, 1.0) / cw;
++	const CGFloat y = (CGFloat)mac->contentTop + inPicY * MAX(dstH, 1.0) / ch;
++	const UINT32 xPos = (UINT32)MIN(MAX(x, 0.0), dstW - 1.0);
++	const UINT32 yPos = (UINT32)MIN(MAX(y, 0.0), dstH - 1.0);
  	if ((xPos == mac->common.pointerX) && (yPos == mac->common.pointerY))
-@@ -996,217 +1246,231 @@
+ 		return;
+ 
++	/* 本项目修复（v2.5b）：这里不再做「小幅修正就不发」的过滤。
++	 *
++	 * v2.5 一度加过 MAC_SHADOW_CURSOR_JUMP 过滤，前提是「回传会把客户端
++	 * 往回拉」。但真正的根源是回传时用错了值（投递点 vs 客户端要求点），
++	 * 换成 pending 之后，算出来的位置与客户端当前所在一致，回传本身不再
++	 * 造成回退，也就不需要压制它了 —— 压制反而会让「外部 warp 光标」
++	 * 这类真实变化传不出去。 */
++
+ 	mac->common.pointerX = xPos;
+ 	mac->common.pointerY = yPos;
+ 
++	/* 取证（与 [ptr] 同一开关）：这条日志和客户端自己的位置对照，
++	 * 就能确认发出去的值没有把客户端往回拉。where_src 说明用的是哪个点：
++	 * pend=客户端最后要求的点（正常情况），post=已投递点（没有待投点时）。 */
++	if (mac_shadow_pointer_log())
++		WLog_ERR(TAG, "[ptrout] send=(%" PRIu32 ",%" PRIu32 ") src=%s where=(%.1f,%.1f) last=(%" PRIu32 ",%" PRIu32 ")",
++		         xPos, yPos, pendingValid ? "pend" : (postedValid ? "post" : "live"),
++		         where.x, where.y, mac->common.pointerX, mac->common.pointerY);
++
+ 	SHADOW_MSG_OUT_POINTER_POSITION_UPDATE* msg =
+ 	    calloc(1, sizeof(SHADOW_MSG_OUT_POINTER_POSITION_UPDATE));
+ 	if (!msg)
+@@ -996,217 +1459,231 @@
  
  static void mac_shadow_check_displays(macShadowSubsystem* mac, UINT64 now, BOOL* lost);
  
@@ -431,6 +702,7 @@
 -	       (CGDisplayModeGetHeight(a) == CGDisplayModeGetHeight(b)) &&
 -	       (CGDisplayModeGetPixelWidth(a) == CGDisplayModeGetPixelWidth(b)) &&
 -	       (CGDisplayModeGetPixelHeight(a) == CGDisplayModeGetPixelHeight(b));
+-}
 +	WINPR_ASSERT(mac);
 +
 +	const CGFloat sw = MAX(mac->bounds.size.width, 1.0);
@@ -439,7 +711,16 @@
 +	const double scaleX = (double)width / (double)sw;
 +	const double scaleY = (double)height / (double)sh;
 +	const double scale = MIN(scaleX, scaleY);
-+
+ 
+-/* Whether mode a suits a client of width x height points better than mode b: the
+- * same size, else the largest that fits in it, else the smallest; then HiDPI (drawn
+- * at twice the size and captured in points, so text stays smooth); then the refresh
+- * rate the display has now */
+-static BOOL mac_shadow_mode_better(CGDisplayModeRef a, CGDisplayModeRef b, UINT32 width,
+-                                   UINT32 height, double refresh)
+-{
+-	if (!b)
+-		return TRUE;
 +	UINT32 cw = (UINT32)lround((double)sw * scale);
 +	UINT32 ch = (UINT32)lround((double)sh * scale);
 +	if (cw < 1)
@@ -450,25 +731,31 @@
 +		cw = width;
 +	if (ch > height)
 +		ch = height;
-+
+ 
+-	const size_t aw = CGDisplayModeGetWidth(a);
+-	const size_t ah = CGDisplayModeGetHeight(a);
+-	const size_t bw = CGDisplayModeGetWidth(b);
+-	const size_t bh = CGDisplayModeGetHeight(b);
 +	mac->contentWidth = cw;
 +	mac->contentHeight = ch;
 +	mac->contentLeft = (width - cw) / 2;
 +	mac->contentTop = (height - ch) / 2;
- }
++}
  
--/* Whether mode a suits a client of width x height points better than mode b: the
-- * same size, else the largest that fits in it, else the smallest; then HiDPI (drawn
-- * at twice the size and captured in points, so text stays smooth); then the refresh
-- * rate the display has now */
--static BOOL mac_shadow_mode_better(CGDisplayModeRef a, CGDisplayModeRef b, UINT32 width,
--                                   UINT32 height, double refresh)
+-	const BOOL aExact = (aw == width) && (ah == height);
+-	const BOOL bExact = (bw == width) && (bh == height);
+-	if (aExact != bExact)
+-		return aExact;
 +/* 重建抓屏流（定义在后面）。surface 尺寸或画面位置变了都得重建：
 + * 流的输出尺寸是建流时定死的，不重建就会一直按老尺寸出帧，
 + * 而那些帧会被 mac_shadow_send_frame() 因尺寸不符静默丢掉（表现为黑屏）。 */
 +WINPR_ATTR_NODISCARD
 +static BOOL mac_shadow_capture_restart(macShadowSubsystem* mac);
-+
+ 
+-	const BOOL aFits = (aw <= width) && (ah <= height);
+-	const BOOL bFits = (bw <= width) && (bh <= height);
+-	if (aFits != bFits)
+-		return aFits;
 +/* 让 surface（和抓屏输出）变成 width x height，画面按 mac_shadow_layout_content
 + * 等比缩放居中，多出来的地方由 ScreenCaptureKit 补黑。
 + *
@@ -477,83 +764,34 @@
 +WINPR_ATTR_NODISCARD
 +static BOOL mac_shadow_set_surface_size(macShadowSubsystem* mac, UINT32 width, UINT32 height,
 +                                        BOOL* lost)
- {
--	if (!b)
++{
 +	WINPR_ASSERT(mac);
-+
-+	if (!mac_shadow_size_allowed(width, height))
-+	{
-+		WLog_WARN(TAG, "%" PRIu32 "x%" PRIu32 " is not a size to share: keeping %" PRIu32
-+		               "x%" PRIu32,
-+		          width, height, mac->width, mac->height);
- 		return TRUE;
-+	}
- 
--	const size_t aw = CGDisplayModeGetWidth(a);
--	const size_t ah = CGDisplayModeGetHeight(a);
--	const size_t bw = CGDisplayModeGetWidth(b);
--	const size_t bh = CGDisplayModeGetHeight(b);
-+	const CGRect before = mac->config.destination;
-+	const UINT32 oldW = mac->width;
-+	const UINT32 oldH = mac->height;
- 
--	const BOOL aExact = (aw == width) && (ah == height);
--	const BOOL bExact = (bw == width) && (bh == height);
--	if (aExact != bExact)
--		return aExact;
-+	mac_shadow_layout_content(mac, width, height);
- 
--	const BOOL aFits = (aw <= width) && (ah <= height);
--	const BOOL bFits = (bw <= width) && (bh <= height);
--	if (aFits != bFits)
--		return aFits;
-+	/* 本项目修复（v2.4）：这里原来是
-+	 *     CGRectEqualToRect(before, mac->config.destination)
-+	 * —— 但 layout_content() 只改 contentWidth/Height/Left/Top，**不碰
-+	 * config.destination**，所以那是拿同一个旧值和自己比，恒为真。
-+	 *
-+	 * 后果：surface 尺寸没变、而显示器 bounds 变了（切换显示器输入源、
-+	 * 插拔、改分辨率），函数就提前 return TRUE 什么都不做。此时
-+	 * contentXxx 已经按新显示器算好了（输入映射用新几何），
-+	 * 而 config.destination 还停在旧矩形（画面按旧几何输出）。
-+	 * 输入和画面用的不是同一套比例 → 鼠标移动的距离被系统性放大或缩小，
-+	 * 表现为「快速甩动 5cm，指针只走 3cm」。距离越远偏得越多，但
-+	 * **最终落点是错的、且不会自愈**，正是用户报的现象。
-+	 *
-+	 * 修法：先算出「新布局应有的 destination」，再和旧的比。 */
-+	const CGRect after = CGRectMake((CGFloat)mac->contentLeft, (CGFloat)mac->contentTop,
-+	                                (CGFloat)mac->contentWidth, (CGFloat)mac->contentHeight);
  
 -	const size_t aArea = aw * ah;
 -	const size_t bArea = bw * bh;
 -	if (aArea != bArea)
 -		return aFits ? (aArea > bArea) : (aArea < bArea);
-+	const BOOL sizeSame = (oldW == width) && (oldH == height);
-+	const BOOL layoutSame = (mac->config.width == width) && (mac->config.height == height) &&
-+	                        CGRectEqualToRect(before, after);
-+	if (sizeSame && layoutSame)
++	if (!mac_shadow_size_allowed(width, height))
++	{
++		WLog_WARN(TAG, "%" PRIu32 "x%" PRIu32 " is not a size to share: keeping %" PRIu32
++		               "x%" PRIu32,
++		          width, height, mac->width, mac->height);
 +		return TRUE;
++	}
  
 -	const BOOL aHiDPI = mac_shadow_mode_hidpi(a);
 -	const BOOL bHiDPI = mac_shadow_mode_hidpi(b);
 -	if (aHiDPI != bHiDPI)
 -		return aHiDPI;
-+	mac->width = width;
-+	mac->height = height;
-+	mac->config.width = width;
-+	mac->config.height = height;
-+	mac->config.destination = after;
++	const CGRect before = mac->config.destination;
++	const UINT32 oldW = mac->width;
++	const UINT32 oldH = mac->height;
  
 -	const BOOL aRefresh = fabs(CGDisplayModeGetRefreshRate(a) - refresh) < 0.5;
 -	const BOOL bRefresh = fabs(CGDisplayModeGetRefreshRate(b) - refresh) < 0.5;
 -	return aRefresh && !bRefresh;
 -}
-+	/* 这行日志是排「黑边对不对」的唯一依据：内容区就是画面真正占的地方，
-+	 * 它两侧（或上下）剩下的就是黑边。客户端报「还有一圈黑边」时先看这里。 */
-+	WLog_INFO(TAG, "surface %" PRIu32 "x%" PRIu32 ", picture %" PRIu32 "x%" PRIu32
-+	               " at (%" PRIu32 ",%" PRIu32 "): %" PRIu32 "px borders",
-+	          width, height, mac->contentWidth, mac->contentHeight, mac->contentLeft,
-+	          mac->contentTop, mac->contentTop > 0 ? mac->contentTop * 2 : mac->contentLeft * 2);
++	mac_shadow_layout_content(mac, width, height);
  
 -/* the display's mode for a client of width x height points, retained; nullptr when
 - * the display has no mode for a desktop */
@@ -571,28 +809,77 @@
 -		CFRelease(options);
 -	if (!modes)
 -		return nullptr;
--
++	/* 本项目修复（v2.4）：这里原来是
++	 *     CGRectEqualToRect(before, mac->config.destination)
++	 * —— 但 layout_content() 只改 contentWidth/Height/Left/Top，**不碰
++	 * config.destination**，所以那是拿同一个旧值和自己比，恒为真。
++	 *
++	 * 后果：surface 尺寸没变、而显示器 bounds 变了（切换显示器输入源、
++	 * 插拔、改分辨率），函数就提前 return TRUE 什么都不做。此时
++	 * contentXxx 已经按新显示器算好了（输入映射用新几何），
++	 * 而 config.destination 还停在旧矩形（画面按旧几何输出）。
++	 * 输入和画面用的不是同一套比例 → 鼠标移动的距离被系统性放大或缩小，
++	 * 表现为「快速甩动 5cm，指针只走 3cm」。距离越远偏得越多，但
++	 * **最终落点是错的、且不会自愈**，正是用户报的现象。
++	 *
++	 * 修法：先算出「新布局应有的 destination」，再和旧的比。 */
++	const CGRect after = CGRectMake((CGFloat)mac->contentLeft, (CGFloat)mac->contentTop,
++	                                (CGFloat)mac->contentWidth, (CGFloat)mac->contentHeight);
+ 
 -	const double refresh = current ? CGDisplayModeGetRefreshRate(current) : 0.0;
 -	CGDisplayModeRef best = nullptr;
 -	for (CFIndex x = 0; x < CFArrayGetCount(modes); x++)
-+	if (sizeSame)
- 	{
+-	{
 -		CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, x);
 -		if (!CGDisplayModeIsUsableForDesktopGUI(mode))
 -			continue;
 -		if (mac_shadow_mode_better(mode, best, width, height, refresh))
 -			best = mode;
+-	}
++	const BOOL sizeSame = (oldW == width) && (oldH == height);
++	const BOOL layoutSame = (mac->config.width == width) && (mac->config.height == height) &&
++	                        CGRectEqualToRect(before, after);
++	if (sizeSame && layoutSame)
++		return TRUE;
+ 
+-	if (best)
+-		CGDisplayModeRetain(best);
+-	CFRelease(modes);
+-	return best;
+-}
++	mac->width = width;
++	mac->height = height;
++	mac->config.width = width;
++	mac->config.height = height;
++	mac->config.destination = after;
+ 
+-/* The mode is set for this process only: the system sets the display's own mode
+- * again when the process ends, also when it crashes or is killed */
+-static BOOL mac_shadow_mode_set(CGDirectDisplayID display, CGDisplayModeRef mode)
+-{
+-	CGDisplayConfigRef config = nullptr;
+-	if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess)
+-		return FALSE;
++	/* 这行日志是排「黑边对不对」的唯一依据：内容区就是画面真正占的地方，
++	 * 它两侧（或上下）剩下的就是黑边。客户端报「还有一圈黑边」时先看这里。 */
++	WLog_INFO(TAG, "surface %" PRIu32 "x%" PRIu32 ", picture %" PRIu32 "x%" PRIu32
++	               " at (%" PRIu32 ",%" PRIu32 "): %" PRIu32 "px borders",
++	          width, height, mac->contentWidth, mac->contentHeight, mac->contentLeft,
++	          mac->contentTop, mac->contentTop > 0 ? mac->contentTop * 2 : mac->contentLeft * 2);
+ 
+-	if (CGConfigureDisplayWithDisplayMode(config, display, mode, nullptr) != kCGErrorSuccess)
++	if (sizeSame)
+ 	{
+-		(void)CGCancelDisplayConfiguration(config);
+-		return FALSE;
 +		/* surface 尺寸没变，只是画面位置变了：surface 不用重建，
 +		 * 但抓屏流是按旧 destinationRect 建的，得重建才会按新位置输出。 */
 +		if (lost && mac->capture && mac->captureRunning)
 +			*lost = !mac_shadow_capture_restart(mac);
 +		return TRUE;
  	}
- 
--	if (best)
--		CGDisplayModeRetain(best);
--	CFRelease(modes);
--	return best;
+-	return CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) == kCGErrorSuccess;
++
 +	/* shadow_screen_resize() 读的是 monitors[selectedMonitor]，所以先把那一项
 +	 * 改成客户端要的矩形，surface 才会跟着变成这个尺寸。 */
 +	WINPR_ASSERT(mac->common.selectedMonitor < ARRAYSIZE(mac->common.monitors));
@@ -617,38 +904,53 @@
 +	return resized;
  }
  
--/* The mode is set for this process only: the system sets the display's own mode
-- * again when the process ends, also when it crashes or is killed */
--static BOOL mac_shadow_mode_set(CGDirectDisplayID display, CGDisplayModeRef mode)
+-/* Subsystem thread: the display shared takes the mode that suits a client of
+- * width x height points, and the surface and the clients its size */
+-static void mac_shadow_mode_follow(macShadowSubsystem* mac, UINT32 width, UINT32 height, BOOL* lost)
 +/* 客户端要的尺寸，没有客户端提过就用显示器自己的（点 → 像素 1:1） */
 +static void mac_shadow_wanted_size(const macShadowSubsystem* mac, UINT32* width, UINT32* height)
  {
--	CGDisplayConfigRef config = nullptr;
--	if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess)
--		return FALSE;
-+	WINPR_ASSERT(mac);
+ 	WINPR_ASSERT(mac);
 +	WINPR_ASSERT(width);
 +	WINPR_ASSERT(height);
  
--	if (CGConfigureDisplayWithDisplayMode(config, display, mode, nullptr) != kCGErrorSuccess)
+-	const CGDirectDisplayID display = mac->display;
+-	CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+-	CGDisplayModeRef mode = mac_shadow_mode_for(display, width, height, current);
+-	if (!current || !mode)
 +	if ((mac->clientWidth >= 1) && (mac->clientHeight >= 1))
  	{
--		(void)CGCancelDisplayConfiguration(config);
--		return FALSE;
+-		WLog_WARN(TAG, "display %" PRIu32 ": no mode for a %" PRIu32 "x%" PRIu32 " client", display,
+-		          width, height);
+-		goto out;
 +		*width = mac->clientWidth;
 +		*height = mac->clientHeight;
 +		return;
  	}
--	return CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) == kCGErrorSuccess;
-+
+ 
+-	if (mac_shadow_mode_equal(mode, current))
+-	{
+-		WLog_DBG(TAG, "display %" PRIu32 ": %zux%zu already suits a %" PRIu32 "x%" PRIu32 " client",
+-		         display, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode), width, height);
+-		goto out;
+-	}
 +	const UINT32 w = (UINT32)lround(MAX(mac->bounds.size.width, 1.0));
 +	const UINT32 h = (UINT32)lround(MAX(mac->bounds.size.height, 1.0));
 +	*width = MAX(w, (UINT32)1);
 +	*height = MAX(h, (UINT32)1);
- }
++}
  
--/* Subsystem thread: the display shared takes the mode that suits a client of
-- * width x height points, and the surface and the clients its size */
+-	/* the display's own mode is the one it had before the first client changed it */
+-	if (mac->originalMode && (mac->originalDisplay != display))
+-	{
+-		CGDisplayModeRelease(mac->originalMode);
+-		mac->originalMode = nullptr;
+-	}
+-	if (!mac->originalMode)
+-	{
+-		mac->originalMode = CGDisplayModeRetain(current);
+-		mac->originalDisplay = display;
+-	}
 +/* Subsystem thread: the surface takes the size the client asks for.
 + *
 + * 本项目补丁（v2.3）：**不再切显示器的物理模式**。
@@ -663,44 +965,10 @@
 + * 2240x1400，得到 2240x1260 的画面居中、上下各 70px 纯黑）。所以改成：
 + * 显示器模式一律不动，只把 surface 改成客户端要的尺寸，缩放交给抓屏那层。
 + * 好处是 Mac 屏幕不再闪、客户端也不再四周一圈黑边。 */
- static void mac_shadow_mode_follow(macShadowSubsystem* mac, UINT32 width, UINT32 height, BOOL* lost)
- {
- 	WINPR_ASSERT(mac);
++static void mac_shadow_mode_follow(macShadowSubsystem* mac, UINT32 width, UINT32 height, BOOL* lost)
++{
++	WINPR_ASSERT(mac);
  
--	const CGDirectDisplayID display = mac->display;
--	CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
--	CGDisplayModeRef mode = mac_shadow_mode_for(display, width, height, current);
--	if (!current || !mode)
--	{
--		WLog_WARN(TAG, "display %" PRIu32 ": no mode for a %" PRIu32 "x%" PRIu32 " client", display,
--		          width, height);
--		goto out;
--	}
-+	mac->clientWidth = width;
-+	mac->clientHeight = height;
-+	WLog_INFO(TAG, "a client wants %" PRIu32 "x%" PRIu32 ": the picture is scaled to fit, the "
-+	               "display keeps its own mode",
-+	          width, height);
- 
--	if (mac_shadow_mode_equal(mode, current))
--	{
--		WLog_DBG(TAG, "display %" PRIu32 ": %zux%zu already suits a %" PRIu32 "x%" PRIu32 " client",
--		         display, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode), width, height);
--		goto out;
--	}
--
--	/* the display's own mode is the one it had before the first client changed it */
--	if (mac->originalMode && (mac->originalDisplay != display))
--	{
--		CGDisplayModeRelease(mac->originalMode);
--		mac->originalMode = nullptr;
--	}
--	if (!mac->originalMode)
--	{
--		mac->originalMode = CGDisplayModeRetain(current);
--		mac->originalDisplay = display;
--	}
--
 -	if (!mac_shadow_mode_set(display, mode))
 -	{
 -		WLog_WARN(
@@ -709,7 +977,12 @@
 -		    display, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode), width, height);
 -		goto out;
 -	}
--
++	mac->clientWidth = width;
++	mac->clientHeight = height;
++	WLog_INFO(TAG, "a client wants %" PRIu32 "x%" PRIu32 ": the picture is scaled to fit, the "
++	               "display keeps its own mode",
++	          width, height);
+ 
 -	WLog_INFO(
 -	    TAG, "display %" PRIu32 ": %zux%zu%s for a %" PRIu32 "x%" PRIu32 " client (was %zux%zu%s)",
 -	    display, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode),
@@ -794,7 +1067,7 @@
  }
  
  static void mac_shadow_subsystem_process_message(macShadowSubsystem* mac, wMessage* message,
-@@ -1237,25 +1501,46 @@
+@@ -1237,25 +1714,46 @@
  		message->Free(message);
  }
  
@@ -851,7 +1124,7 @@
  
  	/* the clients get the whole screen again with the first frame */
  	mac_shadow_refresh(mac);
-@@ -1322,11 +1607,9 @@
+@@ -1322,11 +1820,9 @@
  	mac_shadow_set_virtual_screen(subsystem, count);
  	mac->display = ids[selected];
  	mac->bounds = bounds[selected];
@@ -865,7 +1138,7 @@
  
  	/* a frame of the old size is no use any more */
  	EnterCriticalSection(&mac->frameLock);
-@@ -1337,8 +1620,17 @@
+@@ -1337,8 +1833,17 @@
  	LeaveCriticalSection(&mac->frameLock);
  	mac->sizeWarned = FALSE;
  
@@ -885,7 +1158,7 @@
  
  	/* tried again every second if this fails */
  	*lost = !mac_shadow_capture_restart(mac);
-@@ -1353,10 +1645,57 @@
+@@ -1353,12 +1858,59 @@
  		return;
  	mac->displaysChecked = now;
  
@@ -934,18 +1207,60 @@
 -	if ((CGGetActiveDisplayList(0, nullptr, &count) != kCGErrorSuccess) ||
 -	    ((count == mac->common.numMonitors) && CGRectEqualToRect(bounds, mac->bounds)))
 +	if (CGRectEqualToRect(bounds, mac->bounds))
-+		return;
-+
+ 		return;
+ 
 +	/* 尺寸确实变了，还要排除「ID 漂移但仍是同一块屏」的假变化 */
 +	const UINT32 vendor = CGDisplayVendorNumber(mac->display);
 +	const UINT32 model = CGDisplayModelNumber(mac->display);
 +	if ((vendor == mac->vendor) && (model == mac->model) &&
 +	    (bounds.size.width == mac->bounds.size.width) &&
 +	    (bounds.size.height == mac->bounds.size.height))
- 		return;
- 
++		return;
++
  	mac_shadow_displays_changed(mac, lost);
-@@ -1500,10 +1839,14 @@
+ }
+ 
+@@ -1367,9 +1919,10 @@
+ 	macShadowSubsystem* mac = (macShadowSubsystem*)arg;
+ 	wMessagePipe* MsgPipe = mac->common.MsgPipe;
+ 	HANDLE events[] = { mac->stopEvent, MessageQueue_Event(MsgPipe->In), mac->frameEvent,
+-		                mac->lostEvent };
++		                mac->lostEvent, mac->pointerEvent };
+ 	BOOL lost = FALSE;
+ 	UINT64 restart = 0;
++	DWORD mouseWait = 0; /* 上一轮 flush 算出「窗口还剩多久到期」 */
+ 
+ 	while (1)
+ 	{
+@@ -1377,6 +1930,14 @@
+ 		 * again every second; in any case look at the displays every second */
+ 		const BOOL clients = mac_shadow_has_clients(mac);
+ 		DWORD timeout = clients ? MAC_SHADOW_CURSOR_MS : MAC_SHADOW_DISPLAYS_MS;
++		/* 本项目修复（v2.5c）：有攒下的移动点就按 MAC_SHADOW_MOUSE_MS 的节奏醒来，
++		 * 否则光标要等到下一个 30ms 的周期才动，快速甩动时反而更迟钝。
++		 * mouseWait 是 flush 算出的精确剩余时间（窗口已到期则为 0），
++		 * 按它睡能一次睡到该投的时刻，既不空转也不多等。 */
++		if (clients && (mouseWait > 0))
++			timeout = MIN(timeout, mouseWait);
++		else if (clients && mac_shadow_mouse_pending(mac))
++			timeout = MIN(timeout, MAC_SHADOW_MOUSE_MS);
+ 		if (lost)
+ 			timeout = MIN(timeout, MAC_SHADOW_RESTART_MS);
+ 
+@@ -1405,8 +1966,12 @@
+ 		}
+ 
+ 		mac_shadow_check_displays(mac, now, &lost);
++		mouseWait = 0;
+ 		if (clients)
++		{
++			mouseWait = mac_shadow_mouse_flush(mac, now);
+ 			mac_shadow_cursor_update(mac, now);
++		}
+ 
+ 		wMessage message = WINPR_C_ARRAY_INIT;
+ 		while (MessageQueue_Peek(MsgPipe->In, &message, TRUE))
+@@ -1500,10 +2065,14 @@
  	const MONITOR_DEF* monitor = &subsystem->monitors[subsystem->selectedMonitor];
  	mac->display = ids[subsystem->selectedMonitor];
  	mac->bounds = bounds[subsystem->selectedMonitor];
@@ -961,7 +1276,7 @@
  
  	mac_shadow_set_virtual_screen(subsystem, count);
  
-@@ -1540,8 +1883,8 @@
+@@ -1540,11 +2109,16 @@
  		{
  			/* a client can also ask for another size later (Display Control) */
  			subsystem->ClientResize = mac_shadow_client_resize;
@@ -972,7 +1287,15 @@
  		}
  	}
  
-@@ -1552,7 +1895,7 @@
++	/* 版本指纹。排「装的是不是新版」时**只认这一行** —— 版本号不可信
++	 * （包里的 Info.plist 和库里实际代码可以不一致，v2.3 首发就吃了一次亏）。
++	 * 每次改了 mac_shadow.c 的行为就换这里的编号。 */
++	WLog_INFO(TAG, "patch version: v2.5e-idle (2ms window + wakeup + tail flush + signed checks)");
++
+ 	const BOOL audio = mac_shadow_audio_init(mac);
+ 	if (!audio)
+ 		WLog_WARN(TAG, "sound: no format to offer: no sound");
+@@ -1552,7 +2126,7 @@
  	const macCaptureConfig config = { .display = mac->display,
  		                              .width = mac->width,
  		                              .height = mac->height,
@@ -981,7 +1304,7 @@
  		                              /* the clients draw the cursor */
  		                              .showCursor = FALSE,
  		                              .audio = audio,
-@@ -1564,9 +1907,25 @@
+@@ -1564,9 +2138,25 @@
  		                              .context = mac };
  	mac->config = config;
  
@@ -1008,7 +1331,7 @@
  
  	/* without it the rest works: the clients simply get no clipboard channel */
  	mac->clipboard = mac_clipboard_new(subsystem->server);
-@@ -1701,15 +2060,326 @@
+@@ -1701,15 +2291,326 @@
  /* A connected client keeps the display awake: when it turns off there is
   * nothing left to capture. The first client also wakes it, if it slept. */
  WINPR_ATTR_NODISCARD
@@ -1297,7 +1620,7 @@
  	macShadowSubsystem* mac = (macShadowSubsystem*)subsystem;
  	WINPR_ASSERT(mac);
  	WINPR_ASSERT(client);
- 
++
 +	/* 第一个客户端：先确保抓屏在跑。
 +	 *
 +	 * 本项目补丁：抓屏失败**不再直接拒绝连接**。
@@ -1317,7 +1640,7 @@
 +	EnterCriticalSection(&mac->clientLock);
 +	const BOOL firstClient = (mac->clients == 0);
 +	LeaveCriticalSection(&mac->clientLock);
-+
+ 
 +	if (firstClient && !mac_shadow_ensure_capture(mac))
 +	{
 +		WLog_WARN(TAG, "the screen cannot be captured yet: letting the client in anyway, "
@@ -1337,7 +1660,7 @@
  	{
  		BOOL counted = FALSE;
  		EnterCriticalSection(&mac->clientLock);
-@@ -1755,17 +2425,28 @@
+@@ -1755,17 +2656,28 @@
  	WINPR_ASSERT(client);
  
  	BOOL restore = FALSE;
@@ -1373,7 +1696,7 @@
  		if (mac->sizeClient == client)
  			mac->sizeClient = nullptr;
  		if (ArrayList_Contains(mac->interactive, client))
-@@ -1776,6 +2457,11 @@
+@@ -1776,6 +2688,11 @@
  	}
  	LeaveCriticalSection(&mac->clientLock);
  
@@ -1385,7 +1708,7 @@
  	if (restore && !MessageQueue_Post(mac->common.MsgPipe->In, nullptr, MAC_SHADOW_MSG_RESTORE_MODE,
  	                                  nullptr, nullptr))
  		WLog_WARN(TAG, "cannot ask for the display's own mode");
-@@ -1797,11 +2483,12 @@
+@@ -1797,11 +2714,12 @@
  		return -1;
  	}
  
@@ -1403,3 +1726,335 @@
  
  	return 1;
  }
+@@ -1826,6 +2744,8 @@
+ 		(void)CloseHandle(mac->stopEvent);
+ 	if (mac->lostEvent)
+ 		(void)CloseHandle(mac->lostEvent);
++	if (mac->pointerEvent)
++		(void)CloseHandle(mac->pointerEvent);
+ 	free(mac);
+ }
+ 
+@@ -1856,7 +2776,11 @@
+ 	mac->frameEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+ 	mac->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+ 	mac->lostEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+-	if (!mac->interactive || !mac->frameEvent || !mac->stopEvent || !mac->lostEvent)
++	/* 本项目修复（v2.5c）：auto-reset（第二个参数 FALSE）—— 攒点后置位，
++	 * 子系统线程取走一次自动清零，不需要手动 Reset。 */
++	mac->pointerEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
++	if (!mac->interactive || !mac->frameEvent || !mac->stopEvent || !mac->lostEvent ||
++	    !mac->pointerEvent)
+ 	{
+ 		mac_shadow_subsystem_free(&mac->common);
+ 		return nullptr;
+--- a/server/shadow/Mac/mac_shadow.h
++++ b/server/shadow/Mac/mac_shadow.h
+@@ -48,15 +48,47 @@
+ 	/* the display shared, in global display coordinates (points) */
+ 	CGDirectDisplayID display;
+ 	CGRect bounds;
++	/* 本项目补丁：显示器的物理标识。
++	 * CGDirectDisplayID 不是稳定身份 —— 显示器睡眠/唤醒的瞬间它会漂移
++	 * （本机实测 2 → 26 → 2）。用 vendor/model 才能判断「还是不是同一块屏」，
++	 * 否则每次唤醒都会被当成换了显示器，触发一次不必要的抓屏拆建。 */
++	UINT32 vendor;
++	UINT32 model;
+ 	/* the size of the surface and of the captured frames, in pixels */
+ 	UINT32 width;
+ 	UINT32 height;
+ 
++	/* 本项目补丁：画面在 surface 里的实际位置。
++	 *
++	 * 显示器的分辨率（16:9 / 4:3 / 5:16）和客户端窗口的比例（16:10 的笔记本
++	 * 最常见）经常对不上，而面板根本没有那个比例的模式 —— 切模式永远配不上。
++	 * 所以改成：surface 直接按客户端要的尺寸，让 ScreenCaptureKit 把显示器
++	 * 画面**等比缩放**后居中放进这个尺寸，空出来的地方由它补黑。
++	 * 实测（macOS 27 / M6）：16:9 的屏抓成 2240x1400，得到 2240x1260 的画面
++	 * 居中、上下各 70px 纯黑，画面比例精确保持 16:9。
++	 *
++	 * 代价是 surface 坐标不再线性等于显示器坐标，输入和光标要按这组值换算：
++	 * 显示器点 = bounds.origin + (surface 点 - contentLeft/Top) * 比例。
++	 * 尺寸正好等于某个显示模式时内容区就是整个 surface，偏移为 0。 */
++	UINT32 contentWidth;
++	UINT32 contentHeight;
++	UINT32 contentLeft;
++	UINT32 contentTop;
++
++	/* 本项目补丁：客户端要的尺寸（0 = 没有客户端提过）。
++	 * 显示器中途变化（合盖、插拔）后要重新套用，否则客户端会突然收到
++	 * 一个别的尺寸的桌面。 */
++	UINT32 clientWidth;
++	UINT32 clientHeight;
++
+ 	/* the stream, how it was made (to make it again) and the event its end
+ 	 * sets: it ends when the display turns off, and starts again once the
+ 	 * display is back */
+ 	macCapture *capture;
+ 	macCaptureConfig config;
++	/* 本项目补丁：抓屏是否真的在跑。
++	 * 不能用 capture != nullptr 判断 —— init 阶段就创建了对象但没 start。 */
++	BOOL captureRunning;
+ 	HANDLE lostEvent;
+ 	/* when the displays were last looked at */
+ 	UINT64 displaysChecked;
+@@ -70,6 +102,15 @@
+ 	HANDLE frameEvent;
+ 	BOOL sizeWarned;
+ 
++	/* 本项目修复（v2.5c）：输入线程攒下待投递的指针点后用它唤醒子系统线程。
++	 *
++	 * 只靠 WaitForMultipleObjects 的 4ms 超时不够：输入事件来自网络线程，
++	 * 不经过这个循环的事件列表，所以攒下的点平均要等半个窗口才被投出去，
++	 * 叠加起来就是可感知的滞后。有了这个事件，攒点后立刻唤醒，投递延迟
++	 * 只受节流窗口本身限制。Auto-reset：置位后循环取走一次就自动清。
++	 * 用 SetEvent 而非每次都建新对象，开销可以忽略。 */
++	HANDLE pointerEvent;
++
+ 	/* input state: mouse buttons down, modifiers down, the last click */
+ 	UINT32 buttonsDown;
+ 	CGEventFlags modifiers;
+@@ -79,6 +120,36 @@
+ 	int64_t clickCount;
+ 	INT32 wheelRemainder[2];
+ 
++	/* 本项目修复（v2.4）：最后一次**投给系统**的指针位置（显示器全局点）。
++	 *
++	 * 光标回传必须报告这个值，不能当场调 CGEventGetLocation()。
++	 * CGEventPost 是异步的：客户端快速移动时，事件还在系统队列里没消化完，
++	 * 此刻读到的位置停在半路上（实测 800 个零间隔事件要 ~200ms 才排空）。
++	 * 把这个滞后值广播给客户端，而客户端已经按自己发出去的坐标把指针画在前面，
++	 * 于是指针被**往回拉** —— 表现就是「右移到 4 之后又闪回 3」。
++	 *
++	 * 写成 CGPoint 而不是 UINT32，是为了让「客户端坐标 → 屏幕」的换算
++	 * 在回程里精确可逆（两次取整会累积误差）。Under clientLock, 与
++	 * pointerInput 同一把锁。 */
++	CGPoint pointerPosted;
++	BOOL pointerPostedValid;
++
++	/* 本项目修复（v2.5）：把突发到达的移动事件**按时间铺开**，别一次全推给系统。
++	 *
++	 * Windows 侧实测（255 事件/秒，但 93% 的事件间隔是 0ms、95% 挤在突发串里，
++	 * 最长一串 295 个）：这样一次性投递会让系统事件队列瞬间灌满，光标追不上，
++	 * 中途还会出现「往回走」的瞬时错位（实测 28 次倒退，最大 614 点）——
++	 * 用户看到的就是快速甩动时的回弹。
++	 *
++	 * 这里只保留最新的一个点，由子系统线程按 MAC_SHADOW_MOUSE_MS 的节奏投递：
++	 * 一次投递就把光标带到最新位置，中间的中间点本来就没人看得见。
++	 * last 非 0 时表示还有待投递的点。Under clientLock。 */
++	CGPoint pointerPending;
++	BOOL pointerPendingValid;
++	UINT64 lastMousePost;
++	/* 拖动（按下按钮）时不能丢中间点：画图/选字依赖轨迹，得逐个投 */
++	BOOL pointerDragMode;
++
+ 	/* the general pasteboard, shared with the clients */
+ 	macClipboard *clipboard;
+ 
+@@ -108,19 +179,16 @@
+ 	UINT64 pointerInput;
+ 	BOOL cursorResend;
+ 
+-	/* the display takes the size of the client (FREERDP_SHADOW_MAC_RESIZE). Under
+-	 * clientLock: the interactive clients and the one whose size the display has.
++	/* 客户端尺寸是否跟随（FREERDP_SHADOW_MAC_RESIZE，默认开）。Under
++	 * clientLock: the interactive clients and the one whose size the surface has.
+ 	 * The interactive clients are the ones counted when they connected: a client
+ 	 * can lose or gain its right to interact meanwhile (ENCOMSP), so it is looked
+ 	 * up when it leaves instead of being judged again.
+-	 * Only on the subsystem thread: the mode the display had before (set again when
+-	 * the last interactive client leaves) and the mode set for a client */
++	 * 本项目补丁（v2.3）：这里早先是「把显示器切到客户端分辨率」，现在只是
++	 * 「把 surface 改成客户端尺寸、画面等比缩放」，不再碰物理显示模式。 */
+ 	BOOL resize;
+ 	wArrayList *interactive;
+ 	rdpShadowClient *sizeClient;
+-	CGDirectDisplayID originalDisplay;
+-	CGDisplayModeRef originalMode;
+-	CGDisplayModeRef clientMode;
+ 	/* the size requests posted to the subsystem thread, and the last one it handled */
+ 	volatile LONG sizeRequested;
+ 	volatile LONG sizeHandled;
+--- a/server/shadow/Mac/mac_capture.m
++++ b/server/shadow/Mac/mac_capture.m
+@@ -53,6 +53,13 @@
+ 	dispatch_queue_t videoQueue;
+ 	dispatch_queue_t audioQueue;
+ 	BOOL running;
++	/* 本项目补丁：填充黑边用的颜色。
++	 *
++	 * SCStreamConfiguration.backgroundColor 是 assign（unowned(unsafe)）语义：
++	 * 设进去不会 retain，而 SCStream 初始化时会对它做 CGColorCreateCopy。
++	 * 所以必须自己留一个引用、等流销毁再 release —— 否则就是
++	 * 「用已经释放的颜色去拷贝」→ EXC_BAD_ACCESS（实测崩在 copyWithZone）。 */
++	CGColorRef backgroundColor;
+ };
+ 
+ static void mac_capture_log_error(const char *what, NSError *error)
+@@ -274,7 +281,37 @@
+ 			return display;
+ 	}
+ 
+-	WLog_ERR(TAG, "display %" PRIu32 " is not among the ones that can be captured", displayID);
++	/* 本项目补丁：按 ID 找不到时，退一步按物理标识找。
++	 *
++	 * 显示器从睡眠被唤醒的过程中，CGDirectDisplayID 会短暂漂移
++	 * （本机实测 2 → 26 → 2）。此时调用方手里的 displayID 是漂移前的，
++	 * 而 ScreenCaptureKit 报的是漂移后的，ID 对比必然失败。
++	 * 面板的 vendor/model 不会变，用它兜住这一两百毫秒的窗口。 */
++	/* 0 是 CG 用来表示「未知」的值 */
++	const uint32_t vendor = CGDisplayVendorNumber(displayID);
++	const uint32_t model = CGDisplayModelNumber(displayID);
++	if ((vendor != 0) || (model != 0))
++	{
++		for (SCDisplay *display in content.displays)
++		{
++			const uint32_t v = CGDisplayVendorNumber(display.displayID);
++			const uint32_t m = CGDisplayModelNumber(display.displayID);
++			if ((v == vendor) && (m == model) &&
++			    (CGDisplayPixelsWide(display.displayID) == CGDisplayPixelsWide(displayID)))
++			{
++				WLog_INFO(TAG,
++				          "display %" PRIu32 " moved to id %" PRIu32
++				          " while it was waking up; using that one",
++				          displayID, display.displayID);
++				return display;
++			}
++		}
++	}
++
++	/* 这里不打 ERR：调用方会重试，一次失败不是错误，是「还没准备好」。
++	 * 原来打 ERR 导致日志里一条无关紧要的信息看着像是崩溃。 */
++	WLog_DBG(TAG, "display %" PRIu32 " is not in the capturable list yet (%lu present)",
++	         displayID, (unsigned long)content.displays.count);
+ 	return nil;
+ }
+ 
+@@ -305,6 +342,31 @@
+ 		streamConfig.colorSpaceName = kCGColorSpaceSRGB;
+ 		streamConfig.minimumFrameInterval = CMTimeMake(1, (int32_t)MAX(config->fps, 1));
+ 		streamConfig.showsCursor = config->showCursor;
++
++		/* 本项目补丁：画面等比缩放后放进指定矩形，其余补黑。
++		 *
++		 * 显示器的比例（16:9）和客户端窗口的比例（16:10）对不上时，
++		 * 面板并没有对应模式可切，切了也配不上。这里让 ScreenCaptureKit
++		 * 自己缩放并摆放，服务端就得到一个「长边贴满、短边黑边」的画面。
++		 * 实测坐标是输出坐标、左上原点，且脏矩形也按同一坐标系给出，
++		 * 所以增量拷贝不用另外换算。destination 为空时按原来的行为走。 */
++		const CGRect dest = config->destination;
++		if ((dest.size.width >= 1.0) && (dest.size.height >= 1.0))
++		{
++			streamConfig.destinationRect = dest;
++			/* 填充区要稳定可见的黑：不设时系统给的是透明黑，
++			 * 客户端不做 alpha 混合时看着没问题，但换个客户端就可能
++			 * 变成未定义的颜色。显式给一个不透明的黑最稳。
++			 *
++			 * 注意：这个属性不 retain，而 SCStream 初始化时会 CGColorCreateCopy
++			 * 它，所以引用必须活到流销毁（见 mac_capture_free 里的 release）。 */
++			capture->backgroundColor = CGColorCreateSRGB(0.0, 0.0, 0.0, 1.0);
++			if (capture->backgroundColor)
++				streamConfig.backgroundColor = capture->backgroundColor;
++			else
++				WLog_WARN(TAG, "cannot make the black border colour: the border may flicker");
++		}
++
+ 		/* the subsystem keeps the newest frame until it was sent: leave
+ 		 * ScreenCaptureKit enough buffers to go on */
+ 		streamConfig.queueDepth = 5;
+@@ -368,7 +430,8 @@
+ 	return NULL;
+ }
+ 
+-static BOOL mac_capture_wait(const char *what, void (^call)(void (^)(NSError *)))
++static BOOL mac_capture_wait_ex(const char *what, BOOL quiet_instead_of_error,
++                                void (^call)(void (^)(NSError *)))
+ {
+ 	__block NSError *error = nil;
+ 	__block BOOL answered = NO;
+@@ -384,12 +447,23 @@
+ 	        0 ||
+ 	    !answered || error)
+ 	{
+-		mac_capture_log_error(what, answered ? error : nil);
++		if (quiet_instead_of_error)
++		{
++			WLog_DBG(TAG, "%s: not yet (%s %ld)", what, error ? error.domain.UTF8String : "-",
++			         error ? (long)error.code : 0L);
++		}
++		else
++			mac_capture_log_error(what, answered ? error : nil);
+ 		return FALSE;
+ 	}
+ 	return TRUE;
+ }
+ 
++static BOOL mac_capture_wait(const char *what, void (^call)(void (^)(NSError *)))
++{
++	return mac_capture_wait_ex(what, FALSE, call);
++}
++
+ BOOL mac_capture_start(macCapture *capture)
+ {
+ 	if (!capture || !capture->stream)
+@@ -404,6 +478,21 @@
+ 	return capture->running;
+ }
+ 
++BOOL mac_capture_start_quiet(macCapture *capture)
++{
++	if (!capture || !capture->stream)
++		return FALSE;
++	if (capture->running)
++		return TRUE;
++
++	SCStream *stream = capture->stream;
++	capture->running =
++	    mac_capture_wait_ex("starting the screen capture", TRUE, ^(void (^done)(NSError *)) {
++		    [stream startCaptureWithCompletionHandler:done];
++	    });
++	return capture->running;
++}
++
+ void mac_capture_stop(macCapture *capture)
+ {
+ 	if (!capture || !capture->stream || !capture->running)
+@@ -436,5 +525,9 @@
+ 		capture->audioQueue = nil;
+ 	}
+ 
++	/* 流已经销毁，现在才能放掉填充色（它是 assign，不进 ARC 的账） */
++	if (capture->backgroundColor)
++		CGColorRelease(capture->backgroundColor);
++
+ 	free(capture);
+ }
+--- a/server/shadow/Mac/mac_capture.h
++++ b/server/shadow/Mac/mac_capture.h
+@@ -46,6 +46,13 @@
+ 	CGDirectDisplayID display;
+ 	size_t width;  /* of the frames, in pixels */
+ 	size_t height; /* of the frames, in pixels */
++	/* 本项目补丁：画面在帧里的位置（像素，左上原点，输出坐标）。
++	 *
++	 * 显示器的比例和 frame 的比例经常对不上（16:9 的屏，16:10 的笔记本窗口），
++	 * 而面板根本没有那个比例的模式。让 ScreenCaptureKit 把画面等比缩放后
++	 * 放进这个矩形，剩下的地方补背景色，就能做到「长边贴上、短边留黑边」。
++	 * 宽或高为 0 表示不指定，由 ScreenCaptureKit 自己居中放置。 */
++	CGRect destination;
+ 	UINT32 fps;
+ 	BOOL showCursor;
+ 	BOOL audio;       /* capture the sound the computer plays (macOS 13) */
+@@ -75,6 +82,12 @@
+ 	WINPR_ATTR_NODISCARD
+ 	BOOL mac_capture_start(macCapture *capture);
+ 
++	/* 和 mac_capture_start 一样，但失败时不打 ERROR 日志。
++	 * 显示器刚醒时 start 失败是预期内的（调用方会重试），
++	 * 打 ERROR 会让日志看着像真出事了，用户报障时很难分辨。 */
++	WINPR_ATTR_NODISCARD
++	BOOL mac_capture_start_quiet(macCapture *capture);
++
+ 	void mac_capture_stop(macCapture *capture);
+ 
+ #ifdef __cplusplus

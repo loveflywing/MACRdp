@@ -78,6 +78,19 @@ if ! strings "$SRC_LIB" 2>/dev/null | grep -q "SIZE MISMATCH"; then
 fi
 echo "✅ 源库是 v2.4（含指针坐标修复）"
 
+# v2.5 同理单独验：v2.4 的库也含上面两条，光验它们挡不住「拿 v2.4 的库打 2.5 的包」。
+if ! strings "$SRC_LIB" 2>/dev/null | grep -q "v2.5e-idle"; then
+	echo "❌ $SRC_LIB 不是 v2.5：缺移动事件合并节流+静默期回绕修复"
+	echo "   （找不到 \"v2.5e-idle\" 版本串）"
+	echo ""
+	echo "   这是「鼠标快速甩动回弹、停下仍有滞后」的整套修复："
+	echo "     合并突发事件 / 回传用客户端要求点 / 静默期 signed 比较 / 收尾投递。"
+	echo "   修法同上："
+	echo "     cd <FreeRDP 构建目录> && make install"
+	exit 1
+fi
+echo "✅ 源库是 v2.5（含移动合并节流与静默期修复）"
+
 echo "=== 1/6 构建 App ==="
 "$HERE/build-app.sh" > /tmp/macrdp-build.log 2>&1 || {
 	echo "❌ 构建失败，日志："
