@@ -44,7 +44,12 @@ fi
 #
 # 判据用 v2.3 的布局日志格式串：它只在 mac_shadow.c 打完补丁编译后才存在，
 # 上游原版绝对不会有。
+#
+# v2.4 追加一条：指针坐标按**客户端会话尺寸**换算的修复。它防的是另一类回归 ——
+# 「库是新的，但新的是 v2.3 而不是 v2.4」。没有这条，用户报的
+# 「快速甩动鼠标 5cm 指针只走 3cm」在包里依旧存在，而版本号已经写着 2.4。
 PATCH_PROBE="picture %ux%u at"
+PATCH_PROBE_V24="[ptr] in=(%hu,%hu) src=%u"
 SRC_LIB="$FREERDP_SRC/lib/libfreerdp-shadow-subsystem3.3.dylib"
 if [ ! -e "$SRC_LIB" ]; then
 	echo "❌ 找不到 $SRC_LIB"
@@ -60,7 +65,18 @@ if ! strings "$SRC_LIB" 2>/dev/null | grep -q "$PATCH_PROBE"; then
 	echo "     FREERDP_PREFIX=<你的前缀> ./package-dmg.sh"
 	exit 1
 fi
-echo "✅ 源库含本项目补丁（$PATCH_PROBE）"
+echo "✅ 源库含本项目补丁（${PATCH_PROBE}）"
+
+# v2.4 必须单独验：v2.3 的库也含上面那条，光验它挡不住「拿 v2.3 的库打 2.4 的包」。
+if ! strings "$SRC_LIB" 2>/dev/null | grep -q "SIZE MISMATCH"; then
+	echo "❌ $SRC_LIB 不是 v2.4：缺指针坐标修复（找不到 \"SIZE MISMATCH\" 诊断串）"
+	echo ""
+	echo "   这是「鼠标快速甩动后指针落点偏移」的修复。没有它，2.4 的包"
+	echo "   仍然会复现该 bug。修法同上："
+	echo "     cd <FreeRDP 构建目录> && make install"
+	exit 1
+fi
+echo "✅ 源库是 v2.4（含指针坐标修复）"
 
 echo "=== 1/6 构建 App ==="
 "$HERE/build-app.sh" > /tmp/macrdp-build.log 2>&1 || {

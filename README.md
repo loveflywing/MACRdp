@@ -459,6 +459,96 @@ ensure_capture: capture started: a client is connected        ← 0.9 秒后
 
 ---
 
+## 鼠标跟手：指针坐标按客户端会话尺寸换算（v2.4）
+
+**症状**：快速甩动鼠标时，Windows 上看到的指针走得比实际距离短。
+用户实测「移动 5cm，指针只走了 3cm」，且**松手后的最终落点也是错的**。
+
+### 根因
+
+RDP 的鼠标指针事件里，坐标是**客户端自己会话桌面**的坐标系
+（`settings` 里的 `DesktopWidth/Height`），**不是服务端 surface 的坐标系**。
+
+两者绝大多数时候相等，但**不一定**：
+
+- 服务端换 surface 尺寸要走 `MessageQueue → 子系统线程 → shadow_screen_resize`，这中间有时差；
+- 客户端尺寸没能被接受时（比例不合适、超过像素上限），surface 会停在旧尺寸。
+
+一旦 surface 小于客户端会话，`mac_shadow_point()` 用 surface 尺寸去解读客户端坐标，
+**整段位移就被按比例缩放**：
+
+```
+surface 2240，客户端 3840
+→ 每移动 5cm，指针只走 5 × 2240/3840 = 2.9cm ≈ 3cm
+```
+
+距离越远偏得越多，而且落点不会自愈 —— 与实测完全吻合。
+
+### 修法
+
+`mac_shadow_point()` 增加 `srcW/srcH` 参数：拿到客户端会话尺寸就按它换算，
+拿不到才退回 surface 尺寸。核心是把客户端坐标空间**连同它的黑边**一起折算到
+surface 坐标空间，之后就完全走原来那套换算：
+
+```c
+const CGFloat kx = cw / MAX(sw, 1.0);   // sw == cw 时 kx == 1
+const CGFloat surfX = contentLeft + (x - contentLeft) * kx;
+```
+
+`sw == cw` 时公式逐字退化成 v2.3 的行为 —— 有数值回归守着这一点：
+
+| 场景 | 与 v2.3 的最大差异 |
+|---|---|
+| surface 与客户端尺寸一致（绝大多数情况） | **0.000000000 点** |
+| 不一致（surface 2240 / 客户端 3840） | 旧实现到中点就顶到屏幕边缘，位移被吞；新实现全程线性、满量程覆盖 |
+
+### 顺带修掉的一个隐性 bug
+
+`mac_shadow_set_surface_size()` 里的早退判定原本是：
+
+```c
+const CGRect before = mac->config.destination;
+mac_shadow_layout_content(mac, width, height);   // 只改 contentXxx，不碰 config.destination
+const BOOL layoutSame = ... && CGRectEqualToRect(before, mac->config.destination);
+```
+
+`layout_content()` 不动 `config.destination`，所以那是**拿旧值和自己比，恒为真**。
+后果：surface 尺寸没变、而显示器 `bounds` 变了（切换显示器输入源、插拔、改分辨率）时，
+函数直接返回什么都不做 —— 输入映射用的 `contentXxx` 已经按新显示器算好，
+而画面还按旧矩形输出，两者用了不同的几何。现在先算出新的 destination 再比。
+
+### 排查手法
+
+试过并**排除**的方向（都有实测证据，别再重复走）：
+
+| 方向 | 结论 |
+|---|---|
+| `CGEventPost` 吞事件 | **不吞**。连发 5000 个零间隔事件最终全部到位，误差 0.00 |
+| 事件积压 | 只积压不丢失，800 个零间隔约 200ms 排空；间隔 ≥200µs（≤5kHz）就零积压 |
+| 坐标映射数学 | `scaleX == scaleY`，满量程 100% |
+| 坐标单位（点 vs 像素） | 是逻辑点，`CGEventBounds` 与 `CGEventPost` 同单位，无 2 倍误差 |
+| 消息队列扩容 | `realloc` 扩容，不丢事件 |
+| 帧缓存策略 | 只留最新帧 + 脏区并集，不丢内容 |
+| 编码器自适应降帧 | 只有 Win/X11 子系统调 `preferred_fps`，Mac 不调，无影响 |
+
+留了一个**可开关的取证日志**，默认关闭：
+
+```bash
+FREERDP_SHADOW_MAC_POINTER_LOG=1   # 每个鼠标移动打一行
+```
+
+输出形如（`src` 与 `cf` 不等就是上面那个尺寸不匹配的场景）：
+
+```
+[ptr] in=(1920,1080) src=3840x2160 map=(959.8,504.8) got=(959.5,504.0)
+      ptr=(959,504) cf=2240x1400 pic=2240x1260@0,70 bounds=1920x1080 <<< SIZE MISMATCH
+```
+
+四个坐标一对照就知道断在哪一环：`in` 与 `map` 不成比例 → 映射问题；
+`map` 与 `got` 差得多 → 投递被吞；`ptr` 与 `map` 对不上 → 被光标回传覆盖。
+
+---
+
 ## 画面比例：等比缩放 + 只留一对黑边（v2.3）
 
 v2.2 及之前是「让 Mac 的显示器去切分辨率，尽量贴合客户端」。v2.3 换掉了这条路 ——
