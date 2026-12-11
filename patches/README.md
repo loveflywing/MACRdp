@@ -20,7 +20,7 @@ patch -p0 < 0003-mac-shadow-header.patch
 
 | 文件 | hunk | 改的是 | 负责修 |
 |---|---|---|---|
-| `0001-mac-shadow-full.patch` | 15 | `mac_shadow.c` | 按需抓屏 / 熄屏可连 / 分辨率跟随 / 唤醒显示器 / 抓屏启动重试 |
+| `0001-mac-shadow-full.patch` | 19 | `mac_shadow.c` | 按需抓屏 / 熄屏可连 / 唤醒显示器 / 抓屏重试期间持续唤醒 / 分辨率跟随但避免无效闪屏 / 抓屏失败不踢客户端 |
 | `0002-mac-capture-display-id.patch` | 4 | `mac_capture.m` | 显示器 ID 漂移兜底 / 失败日志降噪 |
 | `0003-mac-shadow-header.patch` | 2 | `mac_shadow.h` | 新增 `captureRunning`、`vendor`、`model` 字段 |
 
@@ -143,6 +143,172 @@ for (attempt = 0; attempt < 20; attempt++) {
 重试期间的失败是**预期内**的，不该打 `ERROR`。原来 `mac_capture_wait()` 无条件打
 ERROR，日志里一条正常重试看着像真崩了，用户报障时根本分辨不出来。
 `_quiet` 版本改用 `WLog_DBG`，只有 20 次全失败才报 `ERR`。
+
+---
+
+# 缺陷五：重试期间只干等，不叫醒屏幕 —— 熄屏 20 次全失败
+
+这一条是缺陷四的**延续 bug**：重试框架搭好了，但重试循环里什么都不做。
+
+## 现象
+
+锁屏 + 熄屏状态下，Windows 端输完密码：黑屏一会 → 鼠标指针不变色 → **退出**。
+日志里正好 20 条：
+
+```
+[11:16:14:774] the display is not ready for capture yet (attempt 1)
+...（每 320ms 一条，共 20 条）
+[11:16:20:937] cannot start the capture after 20 attempts
+[11:16:21]     客户端已断开
+```
+
+而同一台机器上、屏幕亮着时，同类连接是**成功**的（`capture started: a client is connected`）。
+
+## 根因：两处判据都写错了
+
+### (1) `CGDisplayIsActive()` 对幽灵 ID 也返回 true
+
+本机实测（macOS 27 / Mac mini M6）—— 这是整条链最关键的一个事实：
+
+| display ID | `IsActive` | `IsAsleep` | `PixelsWide` | `Bounds` |
+|---|---|---|---|---|
+| `2`（真实主屏） | **true** | false | 1920 | `{0,0,1920,1080}` |
+| `9999`（**不存在**） | **true** | true | 0 | `{0,0,0,0}` |
+| `26`（入睡瞬间的过渡 ID） | **true** | true | 0 | `{0,0,0,0}` |
+
+`CGDisplayIsActive` 回答的是「这个 ID 在 CG 记录里算不算 active 条目」，
+**不是**「这块屏现在亮着」。用它做判据等于把判据写成近似恒真，
+于是 `wake_display()` 一进门就 `return TRUE` —— **日志里连一条 wake 都没有**。
+
+正确判据是**有没有像素**：`CGDisplayPixelsWide/High != 0` 且 `Bounds` 非空。
+
+### (2) 屏幕真睡时 `SCShareableContent` 返回 0 块屏
+
+实测（`pmset displaysleepnow` 后连续采样 20 次，每次间隔 350ms）：
+
+```
+asleep=1 pixels=1920x1080 SCcount=0     ← 全程如此，pixels 不退化成 0
+```
+
+两个要点：
+
+- `pixels` 仍然报 1920x1080（**只有幽灵 ID 才退化成 0**）—— 所以「按尺寸判断」
+  在真睡状态下也救不了，必须靠 `SCcount`
+- `mac_capture_new()` 内部要 `SCShareableContent` 拿可抓取显示器，
+  `SCcount=0` 时必然返回 NULL，**等多久都不会自己出现**
+
+## 改法：重试循环里持续唤醒
+
+```c
+for (attempt = 0; attempt < 20; attempt++) {
+    if (attempt > 0) {
+        Sleep(300);
+        if ((attempt % 4) == 0)              // 每约 1.2 秒补一次
+            mac_shadow_ask_display_to_wake(); // IOPMAssertionDeclareUserActivity
+    }
+    ...
+}
+```
+
+`IOPMAssertionDeclareUserActivity(kIOPMUserActiveRemote)` 就是「远程用户按了一下键盘」。
+实测效果（同一个进程内的轮询）：
+
+| 时间 | `asleep` | `SCcount` |
+|---|---|---|
+| 唤醒前 | 1 | **0** |
+| t=0.4s | 1 | **1** ← SC 先把屏交出来了 |
+| t=1.3s | 0 | 1 |
+
+注意 **SC 比 `asleep` 标志先就绪**（0.4s vs 1.3s）。所以判据必须看 SC / 像素，
+不能等 `asleep` 归零 —— 那会白白多等 1 秒。
+
+## 对照实验（这是根因判断的证据）
+
+同一台机器、同样先 `pmset displaysleepnow`，只改「重试期间是否唤醒」：
+
+| 重试期间 | 结果 |
+|---|---|
+| **只干等**（旧代码） | ❌ 20 次全失败 —— 与用户日志完全一致 |
+| **每 4 次补一次唤醒**（新代码） | ✅ **第 5 次尝试、2.3 秒** 成功 `startCapture` |
+
+## 附带改动：抓屏失败不再拒绝连接
+
+原来 `client_connect()` 里：
+
+```c
+if (firstClient && !mac_shadow_ensure_capture(mac))
+    return FALSE;        // ← 这里就是「黑屏一会然后退出」
+```
+
+抓屏起不来只影响「第一帧什么时候到」，不影响连接本身。改成失败也放行，
+并 `SetEvent(lostEvent)` 让子系统线程每秒重试 `capture_restart()`：
+客户端先停在黑窗口里，但**连接是活的**，屏一亮画面就补上。
+
+---
+
+# 缺陷六：每次连接，Mac 自己的屏幕黑一下
+
+## 现象
+
+每次从 Windows 连上来，Mac 的物理屏都闪黑 1~2 秒；断开时再闪一次。
+
+## 根因：为「同一比例稍微大一点」切了分辨率
+
+```
+[11:13:38] mode_follow: display 2: 2048x1152 HiDPI for a 2240x1400 client (was 1920x1080 HiDPI)
+[11:13:43] mode_restore: display 2: back to 1920x1080 HiDPI
+```
+
+客户端 2240x1400 是 **1.6:1**，`mode_for()` 却选了 2048x1152（**16:9**）——
+比例和当前的 1920x1080 **一模一样**。也就是说这次切换：
+
+- 画质没变好（同比例）
+- 黑边没减少（同比例）
+- 只是把逻辑高度从 1080 抬到 1152
+- 代价是**物理屏黑一下**（面板重新同步是硬件行为，无法避免）
+
+## 改法：只在该切的时候切
+
+```c
+static BOOL mac_shadow_resize_worthwhile(curW, curH, newW, newH, clientW, clientH)
+{
+    /* 用对数比衡量比例偏离，对放大缩小对称 */
+    curDev = fabs(log((curW/curH) / (clientW/clientH)));
+    newDev = fabs(log((newW/newH) / (clientW/clientH)));
+
+    if (newDev < curDev * 0.9)      return TRUE;  // 1. 比例明显更贴合 → 切
+    if (gain(new, cur) >= 1.25)     return TRUE;  // 2. 像素明显更多 → 切
+    return FALSE;                                  // 3. 否则别黑屏
+}
+```
+
+判据跑过的用例（`mac_shadow_resize_worthwhile` 单元验证）：
+
+| 当前 → 目标 | 客户端 | 判定 | 理由 |
+|---|---|---|---|
+| 1920x1080 → 2048x1152 | 2240x1400 | **跳过** | 同 16:9，比例无改善 |
+| 1920x1080 → 2560x1440 | 2560x1440 | 切 | 像素增益 1.78× |
+| 1920x1080 → 3840x2160 | 3840x2160 | 切 | 像素 4× |
+| 1920x1080 → 1600x1200 | 1024x768 | 切 | 16:9 → 4:3，明显贴合 |
+| 1920x1080 → 1680x1120 | 1500x1000 | 切 | 16:9 → 3:2，明显贴合 |
+| 1920x1080 → 1950x1100 | 2240x1400 | **跳过** | 增益仅 1.03× |
+
+实测结果：客户端 2240x1400 连入，全程 `UI Looks like: 1920 x 1080` 不变，
+日志出现 `keeping 1920x1080 for a 2240x1400 client (switching to 2048x1152
+would only flicker the screen)`，**物理屏不闪了**。
+
+## 想要「填满整个客户端窗口」怎么办
+
+这次改动让「比例相同、只是略大」不再切屏。如果你确实想让 Mac 桌面尺寸严格
+等于客户端窗口（比如避免任何等比缩放），把客户端分辨率设成和 Mac 一致，
+或者显式关掉这个启发式：
+
+```c
+// mac_shadow.c: mac_shadow_mode_follow() 里，把这段判断注释掉
+if (!mac_shadow_resize_worthwhile(...)) { ... goto out; }
+```
+
+代价就是恢复「每连一次屏闪一下」。
 
 ---
 
