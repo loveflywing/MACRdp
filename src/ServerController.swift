@@ -273,7 +273,14 @@ final class ServerController: ObservableObject {
         // 帧率与在途帧：progressive 编码下 6 帧能喂饱管道（实测 1→5）
         env["FREERDP_SHADOW_FPS"] = env["FREERDP_SHADOW_FPS"] ?? "60"
         env["FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT"] = env["FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT"] ?? "6"
-        env["FREERDP_SHADOW_RESIZE"] = env["FREERDP_SHADOW_RESIZE"] ?? "1"
+        // ★ 名字必须是 FREERDP_SHADOW_MAC_RESIZE，不是 FREERDP_SHADOW_RESIZE。
+        //   mac_shadow.c 里写死的是：
+        //     #define MAC_SHADOW_RESIZE_ENV "FREERDP_SHADOW_MAC_RESIZE"
+        //   少一个 _MAC 就完全不生效，而且不会报错 —— 表现为「客户端分辨率变了，
+        //   但画面还是 Mac 原始分辨率，周围一圈黑边」。这个坑踩了很久才找到。
+        //   开启后：客户端连上来，Mac 显示器短暂切到客户端的分辨率（物理屏幕会黑一下），
+        //   最后一个客户端断开后自动切回原来的模式。
+        env["FREERDP_SHADOW_MAC_RESIZE"] = env["FREERDP_SHADOW_MAC_RESIZE"] ?? "1"
         p.environment = env
 
         // 认证方式二选一，由「有没有 SAM 文件」决定：

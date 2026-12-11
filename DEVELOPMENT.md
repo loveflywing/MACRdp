@@ -191,7 +191,7 @@ cd /Users/longjing/WorkBuddy/2026-12-10-02-14-56/mac-rdp
 |---|---|---|
 | `FREERDP_SHADOW_FPS` | 60 | 采集与编码帧率上限 |
 | `FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT` | 2 | 在途帧数，小=低延迟，大=高吞吐 |
-| `FREERDP_SHADOW_RESIZE` | 1 | 跟随客户端切换本机分辨率 |
+| `FREERDP_SHADOW_MAC_RESIZE` | 1 | 跟随客户端切换本机分辨率（注意有 `_MAC`，写错不报错但无效） |
 | `PORT` | 3389 | 监听端口 |
 | `BITRATE` | 80000 | 码率 kbit/s |
 

@@ -25,7 +25,10 @@ export FREERDP_SHADOW_FPS="${FREERDP_SHADOW_FPS:-60}"
 # GFX 管道同时在途的帧数。值小=延迟低，值大=吞吐高。
 export FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT="${FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT:-6}"
 # 客户端改变分辨率时，本机显示器跟着切；断开后自动还原。
-export FREERDP_SHADOW_RESIZE="${FREERDP_SHADOW_RESIZE:-1}"
+# ★ 变量名必须是 FREERDP_SHADOW_MAC_RESIZE（mac_shadow.c 里的 MAC_SHADOW_RESIZE_ENV 就是这个）。
+#   写成 FREERDP_SHADOW_RESIZE 不会报错，只是完全无效 —— 表现是「远端分辨率变了，
+#   画面仍是 Mac 原始分辨率，四周一圈黑边」。
+export FREERDP_SHADOW_MAC_RESIZE="${FREERDP_SHADOW_MAC_RESIZE:-1}"
 
 PORT="${PORT:-3389}"
 # 码率（kbit/s）。4K60 桌面内容静态时远低于此值，动态才吃满。
