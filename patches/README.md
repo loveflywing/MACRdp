@@ -1,6 +1,6 @@
 # FreeRDP shadow 补丁集
 
-针对 upstream **FreeRDP 3.34.2** 的 `server/shadow/Mac/` 目录，修七类互相独立的缺陷。
+针对 upstream **FreeRDP 3.34.2** 的 `server/shadow/Mac/` 目录，修八类互相独立的缺陷。
 三个补丁合起来才是完整改动，缺任何一个都会重现某类故障。
 
 ```bash
@@ -13,6 +13,14 @@ patch -p0 < 0003-mac-shadow-header.patch
 > 补丁以 **源码包原版** 为基准（`FreeRDP-3.34.2.tar.gz` 解出来的文件）。
 > 已验证：三个补丁在干净源码上 `patch -p0` 全部干净应用（无 fuzz），
 > 结果与工作版本**字节级一致**（`cmp` 逐个比对 4 个文件，全部 OK）。
+>
+> ⚠️ **生成补丁时基线必须是真的源码包原版。** 曾经踩过一次：拿工作目录里
+> 残留的 `mac_shadow.c.orig` 当基线，而那个文件已被更早的改动污染（含 FPS 补丁、
+> 但缺其他补丁），生成出来的 0001 会在应用后**静默丢掉 FPS 功能**。
+> 判据：基线里不该有 `mac_shadow_fps` / `errno.h` 等本项目的东西。
+> ```bash
+> grep -c "mac_shadow_fps\|errno.h" mac_shadow.c   # 必须为 0
+> ```
 
 ---
 
@@ -20,7 +28,7 @@ patch -p0 < 0003-mac-shadow-header.patch
 
 | 文件 | hunk | 改的是 | 负责修 |
 |---|---|---|---|
-| `0001-mac-shadow-full.patch` | 22 | `mac_shadow.c` | 按需抓屏 / 熄屏可连 / 唤醒显示器 / 抓屏重试 / **等比缩放补黑边（替代切模式）** / 抓屏失败不踢客户端 |
+| `0001-mac-shadow-full.patch` | 25 | `mac_shadow.c` | 按需抓屏 / 熄屏可连 / 唤醒显示器 / 抓屏重试 / **等比缩放补黑边（替代切模式）** / 抓屏失败不踢客户端 / **指针坐标按客户端会话尺寸换算 + surface 布局早退修复（v2.4）** |
 | `0002-mac-capture-display-id.patch` | 9 | `mac_capture.m`、`mac_capture.h` | 显示器 ID 漂移兜底 / 失败日志降噪 / **`destinationRect` + 背景色（黑边）** |
 | `0003-mac-shadow-header.patch` | 2 | `mac_shadow.h` | 新增 `captureRunning` / `vendor` / `model` / **`contentWidth/Height/Left/Top`** / **`clientWidth/Height`** 字段 |
 
@@ -590,4 +598,72 @@ make install
   宽高比与显示器一致（这次能做到，但用户明确说留黑边可接受）。
 - **surface 内存按客户端尺寸算**：新增 `MAC_SHADOW_MAX_SURFACE_PIXELS`
   （16M 像素）上限，`width*height*4` 的缓冲区不会被客户端要的超大尺寸吃光。
-  超过上限的尺寸被拒绝，保持原尺寸。
+  超过上限的尺寸被拒绝，保持原尺寸。- **指针坐标按客户端会话尺寸换算（v2.4）**：`mac_shadow_point()` 多两个参数。
+  `srcW/srcH` 与 `contentWidth/Height` 相等时系数为 1，行为与 v2.3 逐点相同
+  （数值回归最大差异 `0.000000000` 点）。只有两者不等时才启用折算。
+
+---
+
+# 缺陷八：快速甩动鼠标，指针落点偏移（v2.4）
+
+## 现象
+
+Windows 端（mstsc）快速甩动鼠标，指针走的路程比实际操作短：
+**移动 5cm 只走 3cm**，而且**松手后的最终落点也是错的**。
+
+## 根因
+
+RDP 鼠标事件里的坐标是**客户端自己会话桌面**的坐标系
+（`settings` 的 `DesktopWidth/Height`），**不是服务端 surface 的坐标系**。
+
+两者通常相等，但会不等：
+
+- 换 surface 尺寸要走 `MessageQueue → 子系统线程 → shadow_screen_resize`，中间有时差；
+- 客户端尺寸不被接受时（比例不合适、超过 `MAC_SHADOW_MAX_SURFACE_PIXELS`），surface 停在旧尺寸。
+
+一旦 surface 小于客户端会话，`mac_shadow_point()` 拿 surface 尺寸去解读客户端坐标，
+**整段位移被按比例缩放**：
+
+```
+surface 2240，客户端 3840
+→ 移动 5cm，指针只走 5 × 2240/3840 = 2.9cm ≈ 3cm
+```
+
+距离越远偏得越多，落点不会自愈 —— 与实测吻合。
+
+## 改法
+
+```c
+/* 把客户端坐标空间连同它的黑边一起折算到 surface 空间 */
+const CGFloat kx = cw / MAX(sw, 1.0);
+const CGFloat surfX = contentLeft + (x - contentLeft) * kx;
+```
+
+`sw == cw`（绝大多数情况）时 `kx == 1`，公式逐字退化成 v2.3 行为。
+
+同时修掉 `mac_shadow_set_surface_size()` 的早退判定：原本
+
+```c
+const CGRect before = mac->config.destination;
+mac_shadow_layout_content(...);   /* 只改 contentXxx，不碰 config.destination */
+... CGRectEqualToRect(before, mac->config.destination)   /* 拿旧值和自己比，恒真 */
+```
+
+导致 surface 尺寸没变、而显示器 `bounds` 变了时（切换显示器输入源、插拔、改分辨率）
+函数直接返回，**输入用新几何、画面用旧几何**。改为先算新 destination 再比。
+
+## 取证开关
+
+```bash
+FREERDP_SHADOW_MAC_POINTER_LOG=1
+```
+
+每个鼠标移动打一行，六个值一对照就知道断在哪一环：
+
+```
+[ptr] in=(1920,1080) src=3840x2160 map=(959.8,504.8) got=(959.5,504.0)
+      ptr=(959,504) cf=2240x1400 pic=2240x1260@0,70 bounds=1920x1080 <<< SIZE MISMATCH
+```
+
+`in` 与 `map` 不成比例 → 映射问题；`map` 与 `got` 差得多 → 投递被吞；
+`ptr` 与 `map` 对不上 → 被光标回传覆盖。
