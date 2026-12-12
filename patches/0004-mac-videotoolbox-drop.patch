@@ -1,0 +1,29 @@
+--- a/libfreerdp/codec/h264_videotoolbox.m	2026-12-07 18:36:15
++++ b/libfreerdp/codec/h264_videotoolbox.m	2026-12-12 12:34:37
+@@ -1059,6 +1059,8 @@
+ 	if ((h264->width == 0) || (h264->height == 0) || (h264->width > UINT16_MAX) ||
+ 	    (h264->height > UINT16_MAX))
+ 		return -1;
++
++	h264->compressDropped = FALSE;
+ 
+ 	/* 4:2:0 needs even sizes; the YUV buffers are padded (yuv_ensure_buffer), so one more
+ 	 * column or row is readable */
+@@ -1113,8 +1115,17 @@
+ 		return -1;
+ 	}
+ 
++	/* ★ 本项目修复（v2.9.1）：编码器没产出帧（掉帧或零长输出）时，必须标记
++	 * compressDropped。avc420_compress() 只看这个标志决定要不要把脏区重新排队
++	 * （h264.c:569）。这里返回 0 而不设标志，调用方就把它当成「没有变化」，
++	 * 那块区域的更新被永久丢弃 —— 客户端上表现为某片区域停在旧画面、和周围
++	 * 错位（AVC420 是整帧参考的 P 帧流，少一帧后所有后续帧的参考都偏了）。
++	 * Media Foundation 实现在同一位置设了它（h264_mf.c:1405），此处漏了。 */
+ 	if ((enc->length == 0) || (enc->length > UINT32_MAX))
++	{
++		h264->compressDropped = TRUE;
+ 		return 0;
++	}
+ 
+ 	*ppDstData = enc->data;
+ 	*pDstSize = (UINT32)enc->length;
