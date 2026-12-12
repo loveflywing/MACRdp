@@ -2,13 +2,6 @@ import AppKit
 import SwiftUI
 import Combine
 
-// MARK: - 窗口高度联动通知
-
-extension Notification.Name {
-    /// 视图请求父窗口调整高度（SwiftUI 无法直接改 NSWindow）
-    static let macRDPDesiredHeight = Notification.Name("MacRDP.desiredHeight")
-}
-
 // MARK: - App 委托
 
 // AppDelegate 的所有回调都在主线程，标注 @MainActor 才能访问
@@ -42,18 +35,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // 放在 start() 之后：start() 会重建日志文件，之前的 banner 会被清掉
         ctl.logAutostartStatus()
-
-        // 视图展开日志时同步加高窗口
-        NotificationCenter.default.addObserver(
-            forName: .macRDPDesiredHeight,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let self,
-                  let h = note.userInfo?["height"] as? CGFloat,
-                  let w = self.window else { return }
-            self.resizeWindow(w, to: h)
-        }
     }
 
     // MARK: 菜单栏状态项
@@ -185,14 +166,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let ctl = controller else { return }
 
         let hosting = NSHostingController(rootView: ContentView(ctl: ctl))
+        // ★ 让 SwiftUI 自己决定窗口该多大。
+        //   .preferredContentSize 表示「AppKit 读 rootView 的固有尺寸（preferredContentSize）
+        //   当作窗口内容尺寸」。ContentView 的根视图已经固定了宽度、高度由内容自然决定，
+        //   于是窗口高度 = 内容高度，展开日志 / 画质面板时自己就长高，不需要任何常量。
+        //
+        //   踩过的两个坑（都写在这里避免重犯）：
+        //   ① 设成 [] 时 AppKit 完全不参与：窗口停在 setContentSize 的初值，
+        //      展开面板也不变高 —— 除非另外手动测量+发通知，那是又一套要维护的机制。
+        //   ② 什么都不设 + 根视图带 .frame(maxHeight: .infinity) 时，
+        //      内容没有固有高度，AppKit 套用默认大尺寸（实测 965pt），
+        //      内容在里面垂直居中 → 上下各一大片空白。
+        hosting.sizingOptions = .preferredContentSize
         let w = NSWindow(contentViewController: hosting)
-        // 初始高度要跟 ContentView.desiredHeight 算的是同一套逻辑，
-        // 否则「App 重开时已有会话」这一档会以矮窗口启动，底部按钮被挤掉
-        var startH = ProcessInfo.processInfo.environment["SHOW_LOG"] == "1"
-            ? T.expandedH : T.compactH
-        if ProcessInfo.processInfo.environment["SHOW_LOG"] != "1", !ctl.stats.peers.isEmpty {
-            startH += T.peersH
-        }
 
         // 顺序有讲究：先定 styleMask，再改标题栏外观，否则会被重置
         w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
@@ -203,20 +189,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.backgroundColor = .clear
         w.isOpaque = false
         w.isReleasedWhenClosed = false
+        // ★ 不手写 setContentSize。
+        //   之前写 setContentSize(width: T.width, height: 内容高度) 是错的：
+        //   .preferredContentSize 模式下窗口尺寸本来就由 SwiftUI 的固有尺寸决定，
+        //   再手动设一遍等于覆盖它，且我传的高度含了标题栏偏差 →
+        //   实测「停止」按钮下方多出 57pt 空白（代码里 bottom padding 只有 16pt）。
+        //   交给 hosting 全权决定：宽度由根视图的 .frame(width: T.width) 固定，
+        //   高度由内容自然撑开，展开/收起面板时窗口自动跟随。
         w.center()
-        w.setContentSize(NSSize(width: T.width, height: startH))
         w.makeKeyAndOrderFront(nil)
         window = w
-    }
 
-    /// 高度变化时保持顶边不动（macOS 窗口的原点是左下角，直接改高度会往上长）
-    private func resizeWindow(_ w: NSWindow, to height: CGFloat) {
-        var frame = w.frame
-        let delta = height - frame.height
-        guard abs(delta) > 0.5 else { return }
-        frame.origin.y -= delta
-        frame.size.height = height
-        w.setFrame(frame, display: true, animate: true)
+        // 取证开关留着：以后窗口尺寸再出怪事，AUTOSIZE_DEBUG=1 就能看到
+        // fittingSize / contentLayoutRect / frame 的真实数值，不用靠截图猜。
+        if ProcessInfo.processInfo.environment["AUTOSIZE_DEBUG"] == "1" {
+            let v = hosting.view
+            print("[autosize] fittingSize=\(v.fittingSize)")
+            print("[autosize] hosting.preferredContentSize=\(hosting.preferredContentSize)")
+            print("[autosize] window.frame=\(w.frame)")
+            print("[autosize] window.contentLayoutRect=\(w.contentLayoutRect)")
+        }
     }
 
     // MARK: 菜单

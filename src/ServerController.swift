@@ -7,11 +7,56 @@ import ServiceManagement
 
 enum Cfg {
     static let port = ProcessInfo.processInfo.environment["PORT"] ?? "3389"
-    static let bitrate = ProcessInfo.processInfo.environment["BITRATE"] ?? "80000"
 
-    /// 采集帧率：ScreenCaptureKit 向系统索取的帧率（mac_shadow_fps 读取此环境变量）
+    // MARK: 码率 / 帧率（可运行时调整，持久化到 UserDefaults）
+    //
+    // 为什么不再用 `let` + 环境变量：
+    //   原来这两个值是纯环境变量，改一次必须重启进程、而且没法在界面上切。
+    //   用户实测发现 12 Mbps/30fps 与 40 Mbps/60fps 适合不同场景（局域网要画质、
+    //   公网长肥管道要低延迟），需要随手切换，所以改成可写状态。
+    //
+    // 优先级：环境变量 > UserDefaults > 默认值。
+    //   环境变量仍然优先，是为了保留命令行调试能力（run-shadow.sh / 临时覆盖）。
+
+    private static let kBitrate = "MacRDP.bitrate"
+    private static let kFPS = "MacRDP.fps"
+
+    /// 码率（kbit/s）。允许的档位见 `bitrateChoices`。
+    static var bitrate: String {
+        get {
+            if let e = ProcessInfo.processInfo.environment["BITRATE"] { return e }
+            let v = UserDefaults.standard.integer(forKey: kBitrate)
+            return v > 0 ? String(v) : "80000"
+        }
+        set { UserDefaults.standard.set(Int(newValue) ?? 80000, forKey: kBitrate) }
+    }
+
+    /// 采集帧率：ScreenCaptureKit 向系统索取的帧率（mac_shadow_fps 读此环境变量）。
+    /// 库里的合法区间是 1~70，越界会打日志并回落 30。
     static var targetFPS: String {
-        ProcessInfo.processInfo.environment["FREERDP_SHADOW_FPS"] ?? "60"
+        get {
+            if let e = ProcessInfo.processInfo.environment["FREERDP_SHADOW_FPS"] { return e }
+            let v = UserDefaults.standard.integer(forKey: kFPS)
+            return v > 0 ? String(v) : "60"
+        }
+        set { UserDefaults.standard.set(Int(newValue) ?? 60, forKey: kFPS) }
+    }
+
+    /// 界面上的档位。选这几个值是有依据的，不是凑数：
+    ///   码率：12 是实测「静态只吃 3.8 Mbps」时仍不糊的下限；20/40 适合局域网；
+    ///         80 是原默认值（4K 高动态才需要）。
+    ///   帧率：30 让编码次数减半、延迟明显下降；60 是流畅度上限；
+    ///         45 是两个极端之间的折中。
+    static let bitrateChoices: [Int] = [8000, 12000, 20000, 40000, 80000]
+    static let fpsChoices: [Int] = [15, 24, 30, 45, 60]
+
+    /// 在途帧数跟着帧率走：帧率高时管道要有足够帧才喂得饱，
+    /// 帧率低时少放几帧能进一步压低端到端延迟。
+    static func framesInFlight(forFPS fps: Int) -> String {
+        if fps >= 55 { return "6" }
+        if fps >= 40 { return "5" }
+        if fps >= 25 { return "4" }
+        return "3"
     }
 
     /// FreeRDP 根目录。查找顺序（前者优先）：
@@ -270,9 +315,11 @@ final class ServerController: ObservableObject {
         // 外置版必须用 DYLD_LIBRARY_PATH 指到 lib 目录才能加载 6 个 dylib。
         // 两种都设上也无害：内嵌版指向自己包内的 lib，正好一致。
         env["DYLD_LIBRARY_PATH"] = Cfg.freerdpPrefix + "/lib"
-        // 帧率与在途帧：progressive 编码下 6 帧能喂饱管道（实测 1→5）
-        env["FREERDP_SHADOW_FPS"] = env["FREERDP_SHADOW_FPS"] ?? "60"
-        env["FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT"] = env["FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT"] ?? "6"
+        // 帧率与在途帧：progressive 编码下 6 帧能喂饱管道（实测 1→5）。
+        // 值随用户选的帧率走 —— 低帧率时留那么多在途帧只会平添延迟。
+        let fpsInt = Int(Cfg.targetFPS) ?? 60;
+        env["FREERDP_SHADOW_FPS"] = Cfg.targetFPS;
+        env["FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT"] = Cfg.framesInFlight(forFPS: fpsInt);
         // ★ 名字必须是 FREERDP_SHADOW_MAC_RESIZE，不是 FREERDP_SHADOW_RESIZE。
         //   mac_shadow.c 里写死的是：
         //     #define MAC_SHADOW_RESIZE_ENV "FREERDP_SHADOW_MAC_RESIZE"
@@ -352,7 +399,9 @@ final class ServerController: ObservableObject {
             try p.run()
             self.process = p
             writeBanner("启动 shadow server（端口 \(Cfg.port)）")
-            writeBanner(hasSAM
+            // 把生效的画质参数写进日志：出问题时第一件事就是确认「到底跑在哪档」
+            writeBanner("画质：\((Int(Cfg.bitrate) ?? 80000) / 1000) Mbps / \(Cfg.targetFPS) fps")
+                writeBanner(hasSAM
                 ? "认证方式：NLA（校验 sam/SAM 中的凭据）"
                 : "认证方式：PAM（校验本机登录用户名与密码）")
             if Cfg.isEmbedded {
@@ -450,6 +499,48 @@ final class ServerController: ObservableObject {
 
     func toggle() {
         if state.isRunning || process != nil { stop() } else { start() }
+    }
+
+    // MARK: 码率 / 帧率热切换
+
+    /// 当前码率（kbit/s），界面直接绑它
+    var bitrateText: String { Cfg.bitrate }
+
+    /// 当前帧率
+    var fpsText: String { Cfg.targetFPS }
+
+    /// 改码率。**只有服务在跑才需要重启**——`/codec:...bitrate:` 是启动参数，
+    /// FreeRDP 没有运行时改码率的接口。重启只要 1 秒左右，客户端会自动重连。
+    func setBitrate(_ kbps: Int) {
+        guard String(kbps) != Cfg.bitrate else { return }
+        Cfg.bitrate = String(kbps)
+        restartIfRunning(reason: "码率切换为 \(kbps / 1000) Mbps")
+    }
+
+    /// 改帧率。同理需要重启，因为 FREERDP_SHADOW_FPS 是进程启动时读的环境变量。
+    func setFPS(_ fps: Int) {
+        guard String(fps) != Cfg.targetFPS else { return }
+        Cfg.targetFPS = String(fps)
+        restartIfRunning(reason: "帧率切换为 \(fps) fps")
+    }
+
+    /// 服务在跑就重启生效，没跑就只存下配置（下次启动用新值）
+    private func restartIfRunning(reason: String) {
+        objectWillChange.send()
+        guard state.isRunning || process != nil else {
+            writeBanner("\(reason)（服务未运行，已保存，下次启动生效）")
+            return
+        }
+        writeBanner("\(reason)，正在重启服务…")
+        stop()
+        // 等 stop() 的兜底清理（1.2 秒后确认端口已释放）跑完再启动，
+        // 否则会撞上「端口还被占着」→ start() 直接判 running 却不真正重启。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.start()
+            }
+        }
     }
 
     /// App 将要退出时的清理：必须同步做完，不能走 stop() 里的延迟回调

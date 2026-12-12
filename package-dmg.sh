@@ -67,6 +67,17 @@ if ! strings "$SRC_LIB" 2>/dev/null | grep -q "$PATCH_PROBE"; then
 fi
 echo "✅ 源库含本项目补丁（${PATCH_PROBE}）"
 
+# v2.6：验版本串能挡住「拿 v2.5 的库打 2.6 的包」。
+# 这一版修的是黑边坐标换算（contentLeft 被减两次）与光标回传读错数据源。
+# ★ 注意顺序：版本串是**单一标识、逐版替换**的（v2.6 的库里不会再有
+#   "v2.5e-idle" 字样），所以 v2.6 必须先判，且判过之后要跳过 v2.5 的检查，
+#   否则「库是对的、校验却报不是 v2.5」——这个坑实际踩到过一次。
+HAVE_V26=0
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.6-borders"; then
+	HAVE_V26=1
+	echo "✅ 源库是 v2.6（含黑边坐标换算与光标回传修复）"
+fi
+
 # v2.4 必须单独验：v2.3 的库也含上面那条，光验它挡不住「拿 v2.3 的库打 2.4 的包」。
 if ! strings "$SRC_LIB" 2>/dev/null | grep -q "SIZE MISMATCH"; then
 	echo "❌ $SRC_LIB 不是 v2.4：缺指针坐标修复（找不到 \"SIZE MISMATCH\" 诊断串）"
@@ -79,17 +90,33 @@ fi
 echo "✅ 源库是 v2.4（含指针坐标修复）"
 
 # v2.5 同理单独验：v2.4 的库也含上面两条，光验它们挡不住「拿 v2.4 的库打 2.5 的包」。
-if ! strings "$SRC_LIB" 2>/dev/null | grep -q "v2.5e-idle"; then
-	echo "❌ $SRC_LIB 不是 v2.5：缺移动事件合并节流+静默期回绕修复"
-	echo "   （找不到 \"v2.5e-idle\" 版本串）"
+# v2.6 已通过时跳过 —— 它的版本串已经把 v2.5 的内容涵盖进去了。
+if [ "$HAVE_V26" = "0" ]; then
+	if ! strings "$SRC_LIB" 2>/dev/null | grep -q "v2.5e-idle"; then
+		echo "❌ $SRC_LIB 不是 v2.5：缺移动事件合并节流+静默期回绕修复"
+		echo "   （找不到 \"v2.5e-idle\" 版本串）"
+		echo ""
+		echo "   这是「鼠标快速甩动回弹、停下仍有滞后」的整套修复："
+		echo "     合并突发事件 / 回传用客户端要求点 / 静默期 signed 比较 / 收尾投递。"
+		echo "   修法同上："
+		echo "     cd <FreeRDP 构建目录> && make install"
+		exit 1
+	fi
+	echo "✅ 源库是 v2.5（含移动合并节流与静默期修复）"
+fi
+
+# v2.6 兜底：两条老校验都过了但仍不是 v2.6，说明拿的是 v2.5 的库
+if [ "$HAVE_V26" = "0" ]; then
+	echo "❌ $SRC_LIB 不是 v2.6：缺黑边坐标换算修复 + 光标回传修复"
+	echo "   （找不到 \"v2.6-borders\" 版本串）"
 	echo ""
-	echo "   这是「鼠标快速甩动回弹、停下仍有滞后」的整套修复："
-	echo "     合并突发事件 / 回传用客户端要求点 / 静默期 signed 比较 / 收尾投递。"
+	echo "   这一版修的是：16:10 客户端连 16:9 Mac 时，画面底部映射不到位"
+	echo "   （鼠标够不到 Dock）、回传给客户端的坐标落进黑边、"
+	echo "   以及本机物理鼠标移动无法回传（『Mac 上动鼠标、Win 端指针不动』）。"
 	echo "   修法同上："
 	echo "     cd <FreeRDP 构建目录> && make install"
 	exit 1
 fi
-echo "✅ 源库是 v2.5（含移动合并节流与静默期修复）"
 
 echo "=== 1/6 构建 App ==="
 "$HERE/build-app.sh" > /tmp/macrdp-build.log 2>&1 || {

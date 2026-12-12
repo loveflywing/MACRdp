@@ -5,17 +5,20 @@ import Combine
 // MARK: - 设计令牌
 
 /// 窗口尺寸（main.swift 初始化窗口时也要用，因此不设为 private）
+///
+/// ★ 这里**故意没有**「各面板该多高」的常量。
+/// 窗口高度由内容自己决定（main.swift 里 hosting.sizingOptions = .preferredContentSize，
+/// AppKit 读根视图的固有高度当窗口尺寸）：
+/// 之前维护 compactH / expandedH / qualityH / peersH 四个数字，
+/// 只要内容稍微一变（加一行提示、换个字号）就跟实际所需高度错位，
+/// 表现为「底部堆一大片空白」或「底部按钮被截掉」，反复调不准。
+/// 现在只保留两个**真正描述内容**的尺寸：窗口宽度、日志滚动区高度。
 enum T {
     static let cardRadius: CGFloat = 22
     static let spacing: CGFloat = 12
-    /// 内容铺满 contentView（.fullSizeContentView 下 contentView 含标题栏区域），
-    /// 所以上边距要把红绿灯那 32pt 让出来，否则头部会钻到按钮底下
-    static let titlebar: CGFloat = 32
-    static let compactH: CGFloat = 358
-    static let expandedH: CGFloat = 566
-    /// 有会话时「连接来源」会多占一段，窗口必须同步加高，否则内容溢出、
-    /// 底部的开机启动开关和停止按钮会被挤出可视区（实测就是这么发现的）
-    static let peersH: CGFloat = 90
+    /// 日志滚动区的固定高度。滚动区必须有个确定高度，不能 maxHeight: .infinity ——
+    /// 自适应模式下那样会让内容高度测成无穷大、窗口被撑爆。
+    static let logViewH: CGFloat = 300
     static let width: CGFloat = 420
 }
 
@@ -33,6 +36,9 @@ enum T {
 final class UIState: ObservableObject {
     @Published var showLog: Bool
     @Published var copied: Bool = false
+    /// 码率/帧率设置面板是否展开。与日志面板互斥 —— 两者都占竖向空间，
+    /// 同时展开会把窗口撑得比屏幕还高。
+    @Published var showQuality: Bool = false
 
     init() {
         // 环境变量 SHOW_LOG=1 时默认展开日志，便于排查问题
@@ -59,57 +65,50 @@ struct ContentView: View {
     @StateObject private var ui = UIState()
 
     var body: some View {
-        ZStack {
-            backdrop
-            VStack(spacing: T.spacing) {
-                header
-                heroCard
-                if ui.showLog {
-                    logCard.transition(.opacity.combined(with: .move(edge: .bottom)))
-                } else {
-                    Spacer(minLength: 0)
-                }
-                footer
-            }
+        content
             .padding(.horizontal, 16)
-            .padding(.top, T.titlebar + 6)
+            .padding(.top, 10)
             .padding(.bottom, 16)
-        }
-        // 不写死高度：铺满 contentView，由 AppKit 负责窗口尺寸，
-        // 这样不会出现「SwiftUI 内容比 contentView 矮 → 上下各留一半」的悬浮感
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(.smooth(duration: 0.3), value: ui.showLog)
-        .animation(.smooth(duration: 0.3), value: ctl.state)
-        .onChange(of: ui.showLog) { _, v in
-            // 窗口高度由 AppKit 控制，视图改不动，通过通知请求父级同步
-            postHeight()
-        }
-        // 有会话 ↔ 无会话之间切换时，「连接来源」出现/消失也会改变所需高度
-        .onChange(of: ctl.stats.peers.count) { _, _ in
-            postHeight()
-        }
-        .onChange(of: ctl.state) { _, _ in
-            postHeight()
-        }
+            // 宽度固定、高度不限：根视图因此有**确定的固有尺寸**。
+            // NSHostingController 的 .preferredContentSize 就是读这个固有尺寸
+            // 反推窗口该多大 —— 内容多高，窗口就多高，一个常量都不用猜。
+            .frame(width: T.width)
+            // ★ 这里**不能** ignoreSafeArea(.top)。
+            //   .fullSizeContentView 下 contentView 本来就含标题栏区域，
+            //   再让根视图忽略安全区，那 32pt 标题栏会被算两遍：
+            //   实测「停止」按钮下方多出 57pt 空白（含正常 16pt 边距，即多算 32pt）。
+            //   现在内容留在安全区内（自动避开红绿灯），安全区外的标题栏区域
+            //   只由背景去铺 —— 见下一行。
+            // 背景要铺满整个窗口（含标题栏），所以单独让它 ignoreSafeArea。
+            // background 只填充、不参与尺寸计算，不会撑高窗口。
+            .background { backdrop.ignoresSafeArea() }
+            .animation(.smooth(duration: 0.3), value: ui.showLog)
+            .animation(.smooth(duration: 0.3), value: ui.showQuality)
+            .animation(.smooth(duration: 0.3), value: ctl.state)
     }
 
-    /// 把「当前应该多高」告诉 AppKit。
-    /// 为什么需要算而不是写死：日志面板展开(566) 和 连接来源出现(+90) 可以同时成立，
-    /// 两者叠起来比单独任何一个都高；只按 showLog 决定高度就会漏掉这一档。
-    private func postHeight() {
-        NotificationCenter.default.post(
-            name: .macRDPDesiredHeight,
-            object: nil,
-            userInfo: ["height": desiredHeight]
-        )
-    }
-
-    private var desiredHeight: CGFloat {
-        var h = ui.showLog ? T.expandedH : T.compactH
-        if ui.showLog == false, !ctl.stats.peers.isEmpty {
-            h += T.peersH
+    /// 内容主体。
+    ///
+    /// ★ 这里**故意不加** `.frame(maxHeight: .infinity)`。
+    /// 那个修饰器会让视图「可无限伸展」，从而失去固有高度：
+    ///   · NSWindow(contentViewController:) 拿不到确定尺寸 → 套默认大值（实测 965pt）
+    ///   · 内容在这个过高空间里垂直居中 → 上下各一大片空白
+    /// 去掉之后内容按自身的固有高度布局，配合 main.swift 里
+    /// `hosting.sizingOptions = .preferredContentSize`，
+    /// 窗口高度会自动跟着内容走 —— 不需要任何硬编码常量，
+    /// 也不需要手动测量+通知，加一行文字窗口自己就长高。
+    private var content: some View {
+        VStack(spacing: T.spacing) {
+            header
+            heroCard
+            // 日志与画质设置互斥：都占竖向空间，叠起来窗口会超出屏幕
+            if ui.showLog {
+                logCard.transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if ui.showQuality {
+                qualityCard.transition(.opacity.combined(with: .move(edge: .top)))
+            }
+            footer
         }
-        return h
     }
 
     // MARK: 背景
@@ -172,8 +171,28 @@ struct ContentView: View {
 
             Spacer(minLength: 8)
 
+            // 画质设置：点一下展开码率/帧率档位
             Button {
-                withAnimation(.smooth) { ui.showLog.toggle() }
+                withAnimation(.smooth) {
+                    ui.showQuality.toggle()
+                    if ui.showQuality { ui.showLog = false }
+                }
+            } label: {
+                Image(systemName: ui.showQuality ? "chevron.down" : "slider.horizontal.3")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(ui.showQuality ? Color.accentColor : Color.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .help(ui.showQuality ? "收起画质设置" : "码率与帧率")
+
+            Button {
+                withAnimation(.smooth) {
+                    ui.showLog.toggle()
+                    if ui.showLog { ui.showQuality = false }
+                }
             } label: {
                 Image(systemName: ui.showLog ? "chevron.down" : "text.alignleft")
                     .font(.system(size: 12.5, weight: .medium))
@@ -388,6 +407,129 @@ struct ContentView: View {
         }
     }
 
+    // MARK: 画质设置（码率 / 帧率）
+
+    /// 一排胶囊按钮，点哪个就生效哪个。
+    /// 选中项用强调色填充，未选中是半透明灰 —— 一眼能看出当前档位。
+    private func choiceRow(
+        title: String,
+        subtitle: String,
+        choices: [Int],
+        current: Int,
+        unit: String,
+        format: @escaping (Int) -> String,
+        action: @escaping (Int) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(subtitle)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.tertiary)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(choices, id: \.self) { value in
+                    let selected = (value == current)
+                    Button {
+                        action(value)
+                    } label: {
+                        Text(format(value))
+                            .font(.system(size: 11, weight: selected ? .semibold : .regular,
+                                          design: .rounded))
+                            .foregroundStyle(selected ? Color.white : Color.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background {
+                                if selected {
+                                    Capsule().fill(Color.accentColor)
+                                } else {
+                                    Capsule().fill(.primary.opacity(0.06))
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(format(value))\(unit)")
+                }
+            }
+        }
+    }
+
+    private var qualityCard: some View {
+        let bitrateNow = Int(ctl.bitrateText) ?? 80000
+        let fpsNow = Int(ctl.fpsText) ?? 60
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("画质与延迟")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                // 说明「改动会重启」，避免用户点完看到状态闪一下以为出故障
+                if ctl.state.isRunning {
+                    Text("切换会重启服务，约 1 秒")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            choiceRow(
+                title: "码率",
+                subtitle: "越高越清晰，越吃带宽",
+                choices: Cfg.bitrateChoices,
+                current: bitrateNow,
+                unit: " Mbps",
+                format: { "\($0 / 1000)M" },
+                action: { ctl.setBitrate($0) }
+            )
+
+            choiceRow(
+                title: "帧率",
+                subtitle: "越高越流畅，越吃编码",
+                choices: Cfg.fpsChoices,
+                current: fpsNow,
+                unit: " fps",
+                format: { "\($0)" },
+                action: { ctl.setFPS($0) }
+            )
+
+            // 给一句场景建议 —— 这组参数是实测调出来的，直接告诉用户怎么选
+            Text(hint(bitrate: bitrateNow, fps: fpsNow))
+                .font(.system(size: 9.5))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        // 不写 maxHeight: .infinity —— 那是日志面板的做法（它要占满剩余空间给滚动区）。
+        // 画质面板高度由内容决定，写 infinity 会把卡片拉出一大片空白。
+        .frame(maxWidth: .infinity, alignment: .top)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: T.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: T.cardRadius, style: .continuous)
+                .strokeBorder(.white.opacity(0.10), lineWidth: 0.8)
+        )
+    }
+
+    /// 按当前档位给一句人话建议
+    private func hint(bitrate: Int, fps: Int) -> String {
+        var parts: [String] = []
+        if bitrate <= 12000 {
+            parts.append("低码率：适合公网/长肥管道，延迟最低，静态画面仍清晰")
+        } else if bitrate <= 40000 {
+            parts.append("中码率：局域网推荐，动态画面更细腻")
+        } else {
+            parts.append("高码率：4K 高动态才需要，公网高延迟下容易积压")
+        }
+        if fps <= 30 {
+            parts.append("低帧率：编码压力小、延迟低，但光标刷新偏慢")
+        } else {
+            parts.append("高帧率：鼠标更跟手，代价是编码占用翻倍")
+        }
+        return parts.joined(separator: "；") + "。"
+    }
+
     // MARK: 日志
 
     /// 一条渲染用的日志
@@ -468,7 +610,11 @@ struct ContentView: View {
                         .padding(8)
                     }
                 }
-                .frame(maxHeight: .infinity)
+                // 日志滚动区固定高度（不是 maxHeight: .infinity）。
+                // 窗口现在是「内容多高就多高」的自适应模式，
+                // 留 maxHeight: .infinity 会让 ScrollView 无限伸展 →
+                // 内容高度测成无穷大 → 窗口被撑爆。
+                .frame(height: T.logViewH)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(.black.opacity(0.16))
@@ -483,7 +629,6 @@ struct ContentView: View {
             }
         }
         .padding(14)
-        .frame(maxHeight: .infinity)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: T.cardRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: T.cardRadius, style: .continuous)
