@@ -67,6 +67,92 @@ if ! strings "$SRC_LIB" 2>/dev/null | grep -q "$PATCH_PROBE"; then
 fi
 echo "✅ 源库含本项目补丁（${PATCH_PROBE}）"
 
+# v2.9.13：AVC420 有变化就整屏贴回（regionRects 列满），残影从源头消除。
+HAVE_V2913=0
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.13-fullpaste"; then
+	HAVE_V2913=1
+	echo "✅ 源库是 v2.9.13+（AVC420 每次变化整屏贴回）"
+fi
+
+# v2.9.12：验版本串能挡住「拿旧库打新包」。
+# v2.9.11 的整屏刷新写错了位置（每帧扫全屏），导致发帧线程被拖死、客户端黑屏。
+# v2.9.12 把兜底挪回 h264 的 regionRects 层，抓屏每帧成本恢复到 v2.9.9 的水平。
+HAVE_V2912=0
+if [ "$HAVE_V2913" = "1" ]; then
+	HAVE_V2912=1
+fi
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.12-fullrefresh2"; then
+	HAVE_V2912=1
+	echo "✅ 源库是 v2.9.12+（AVC420 周期性整屏重发，不扫全屏）"
+fi
+
+# v2.9.11：验版本串能挡住「拿旧库打新包」。
+# 这一版给 AVC420 加了**周期性整屏重发** —— 帧间编码「只发变化块」,
+# 客户端一旦脱同步就无法自愈（这是「换 H.264 之前没事」的根因）。
+HAVE_V2911=0
+if [ "$HAVE_V2912" = "1" ]; then
+	HAVE_V2911=1
+fi
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.11-fullrefresh"; then
+	HAVE_V2911=1
+	echo "✅ 源库是 v2.9.11+（AVC420 周期性整屏重发）"
+fi
+
+# v2.9.10：验版本串能挡住「拿旧库打新包」。
+# 这一版把脏区来源从 ScreenCaptureKit 的 dirty rect 列表改成**自己按像素算**：
+# 收到帧后与 surface 逐行/逐块 memcmp，凡不同就必须进脏区，不再相信可能漏报的
+# 外部报告。这是「拖动窗口后原位置留残影、且该处再变化才恢复」的修法。
+# ★ 必须排在最前：版本串单一标识、逐版替换。
+HAVE_V2910=0
+if [ "$HAVE_V2911" = "1" ]; then
+	HAVE_V2910=1
+fi
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.10-selfdirty"; then
+	HAVE_V2910=1
+	echo "✅ 源库是 v2.9.10+（脏区按像素自算，不依赖 ScreenCaptureKit 报告）"
+fi
+
+# v2.9.6：验版本串能挡住「拿 v2.9.5 的库打 2.9.6 的包」。
+# 这一版加了 AVC420 返回分布的诊断（avc sent/nochg）——用来定位
+# 「桌面变了、detect_changes 却没测出来」这一类残影成因。
+# ★ 必须排在最前：版本串单一标识、逐版替换。
+HAVE_V296=0
+if [ "$HAVE_V2910" = "1" ]; then
+	HAVE_V296=1
+fi
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.9-selfheal"; then
+	HAVE_V296=1
+	echo "✅ 源库是 v2.9.9+（含拷贝校验与整屏自愈）"
+fi
+
+# v2.9.5：验版本串能挡住「拿 v2.9.2 的库打 2.9.5 的包」。
+# 这一版修的是**编码器丢帧退回的脏区被无条件 clear 抹掉**——那块区域
+# 永久停在客户端旧画面上，直到该处再次变化（表现为残影/叠影、局部错乱）。
+# ★ 必须排在最前：版本串单一标识、逐版替换。
+HAVE_V295=0
+if [ "$HAVE_V296" = "1" ]; then
+	HAVE_V295=1
+fi
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.5-requeue"; then
+	HAVE_V295=1
+	echo "✅ 源库是 v2.9.5+（含编码器丢帧脏区重排）"
+fi
+
+# v2.9.2：验版本串能挡住「拿 v2.9.1 的库打 2.9.2 的包」。
+# 这一版修的是**编码器丢帧后脏区被 region16_clear 抹掉**——那块区域
+# 再也测不出变化，客户端永久停在旧画面（局部迟滞/错位）。
+# ★ 必须排在最前：版本串单一标识、逐版替换，v2.9.2 已通过时所有老版本
+#   的内容必然都在（它是在 v2.8 的基础上叠加的）。
+HAVE_V292=0
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.2-fps"; then
+	HAVE_V292=1
+	echo "✅ 源库是 v2.9.2+（含光标回声抑制与帧率取证）"
+fi
+# v2.9.5 已通过时，v2.9.2 的内容必然也在（版本串逐版替换）
+if [ "$HAVE_V295" = "1" ]; then
+	HAVE_V292=1
+fi
+
 # v2.8：验版本串能挡住「拿 v2.7 的库打 2.8 的包」。
 # 这一版修的是光标位置回传的**回声环路**（Mac 动鼠标抖动，像是在 mac 和
 # win 之间来回弹），并新增帧率取证日志（fps: camera/sent/avg cost）。
@@ -76,6 +162,10 @@ HAVE_V28=0
 if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.8-fps"; then
 	HAVE_V28=1
 	echo "✅ 源库是 v2.8（含光标回声抑制与帧率取证）"
+fi
+# v2.9.2 已通过时，v2.8 的内容必然也在
+if [ "$HAVE_V292" = "1" ]; then
+	HAVE_V28=1
 fi
 
 # v2.6：验版本串能挡住「拿 v2.5 的库打 2.6 的包」。
@@ -141,6 +231,21 @@ if [ "$HAVE_V28" = "0" ]; then
 	echo "   这一版修的是：本机（Mac）移动鼠标时指针抖动 —— "
 	echo "   客户端回显坐标 → 服务端投给系统 → 服务端又读系统光标发回去，"
 	echo "   形成一来一回的回声环路。同时新增 fps 取证日志（camera/sent/avg cost）。"
+	echo "   修法同上："
+	echo "     cd <FreeRDP 构建目录> && make install"
+	exit 1
+fi
+
+# v2.9.2 兜底：老校验都过了但仍不是 v2.9.2+，说明拿的是 v2.8 或更早的库
+if [ "$HAVE_V292" = "0" ]; then
+	echo "❌ $SRC_LIB 不是 v2.9.2+：缺光标回声抑制与帧率取证"
+	echo "   （找不到 \"v2.9.2-fps\" 版本串）"
+	echo ""
+	echo "   这一版修的是：本机移动鼠标时指针抖动（回声环路），"
+	echo "   并新增 fps 取证日志（camera/sent/avg cost）。"
+	echo "   ⚠️ 注意：v2.9.2 一度包含「丢帧脏区重排」，因比较逻辑写错"
+	echo "      （单帧 region 与累计 invalidRegion 永远对不上）导致画面"
+	echo "      无限叠影，已完全回滚。"
 	echo "   修法同上："
 	echo "     cd <FreeRDP 构建目录> && make install"
 	exit 1
@@ -292,10 +397,23 @@ else
 fi
 
 # 由内向外签：改了 Mach-O 的 dylib 必须单独签，否则 App 验签失败
-for f in "$EMBED"/lib/*.dylib "$EMBED"/bin/freerdp-shadow-cli; do
+for f in "$EMBED"/lib/*.dylib "$EMBED"/bin/freerdp-shadow-cli "$EMBED"/bin/winpr-hash; do
+	[ -e "$f" ] || continue
 	codesign --force --sign "$SIGN_ID" "$f" 2>/dev/null || true
 done
-codesign --force --deep --options runtime \
+
+# ★ 关键：--deep 只走标准目录（Frameworks / PlugIns / XPCServices 等），
+# **不覆盖 Resources 下的自定义目录**。我们的 FreeRDP 全在
+# Contents/Resources/freerdp/{bin,lib}，--deep 完全看不见它们，
+# 于是外层签名把这些文件视为「file added」→ 验签失败
+# （`codesign --verify --deep --strict` 报 a sealed resource is missing or invalid），
+# 严重时 amfid 直接 SIGKILL 子进程（表现为 shadow-cli 静默退出、退出码 137）。
+#
+# 正确做法：dylib / 二进制逐个先签（上面已做），然后**不依赖 --deep**，
+# 外层签名按目录把这些资源一并纳入封装。
+# 注意：不用 --options runtime（Hardened Runtime）——本 App 未公证，
+# 开了会让内嵌的未签名/adhoc 子进程更难启动；也不需要它。
+codesign --force \
 	--identifier "${BUNDLE_ID:-local.$(whoami).macrdp}" \
 	--sign "$SIGN_ID" \
 	"$APP"

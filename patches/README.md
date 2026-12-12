@@ -30,7 +30,16 @@ patch -p1 < 0001-mac-shadow-full.patch
 
 ## 补丁清单
 
-`0001-mac-shadow-full.patch` 是**全量**补丁，含以下 5 个文件的全部改动：
+全部补丁按顺序应用（`-p1`，PATH 带 `a/` `b/` 前缀）：
+
+| 补丁 | 内容 | 版本 |
+|---|---|---|
+| `0001-mac-shadow-full.patch` | **全量**：按需抓屏 / 熄屏可连 / 唤醒显示器 / 抓屏重试 / 等比缩放补黑边 / 指针坐标换算 / 光标回声抑制 / 帧率取证 | v2.1 – v2.8 |
+| `0004-mac-videotoolbox-drop.patch` | VideoToolbox 丢帧未标记（`compressDropped`） | v2.9.1 |
+| `0005-mac-requeue-dropped-damage.patch` | 编码器退回的脏区被无条件 clear 抹掉 → 搬回 `mac->pending` 并唤醒主循环 | v2.9.5 |
+| `0006-mac-avc420-fullpaste.patch` | **AVC420 有变化就整屏贴回 `regionRects`** —— 残影根治 | v2.9.6 – v2.9.13 |
+
+`0001` 含以下 5 个文件：
 
 | 文件 | 改的是什么 |
 |---|---|
@@ -42,6 +51,32 @@ patch -p1 < 0001-mac-shadow-full.patch
 
 > 注意：`mac_capture.m` 与 `mac_shadow.h` 的改动原属旧 `0002`/`0003`，
 > v2.8 起已并入 `0001`。
+
+### 关于 `0006`（残影根治）
+
+`libfreerdp/codec/h264.{c,h}` 两处改动：
+
+```c
+/* h264.c：detect_changes() 之后，只要有变化就把 regionRects 填满整屏 */
+if (meta->numRegionRects > 0)
+{
+    /* 逐块 (0,0)-(nSrcWidth,nSrcHeight)，边缘按实际像素裁剪 */
+    RDPGFX_H264_METABLOCK fresh = WINPR_C_ARRAY_INIT;
+    if (allocate_h264_metablock(h264->QP, rects, &fresh, n))
+    {
+        free_h264_metablock(meta);
+        *meta = fresh;   /* 先分配成功再替换，否则失败即整帧丢弃 */
+    }
+}
+```
+
+```c
+/* h264.h：整屏刷新计时挂在上下文上，多客户端各算各的 */
+UINT64 lastFullRefresh;
+```
+
+> 踩坑记录：反过来写（先 `free_h264_metablock` 再 `allocate`）会在一失败时
+> 让 `numRegionRects == 0`，该帧被当作「无变化」整帧丢弃，客户端直接卡死。
 
 ---
 

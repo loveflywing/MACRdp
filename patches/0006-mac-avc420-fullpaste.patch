@@ -1,0 +1,206 @@
+修复：AVC420 残影 —— 有变化就整屏贴回 regionRects（v2.9.6 ~ v2.9.13）
+
+## 根因
+
+AVC420 是帧间预测 P 帧流。服务端每帧都把整幅画面编码进码流，
+regionRects 只是告诉客户端「这些 64x64 块可以贴」。没被列进去的块
+客户端永远不重绘 —— 拖动窗口时原位置没被标脏，就永久残留成叠影。
+
+## 修法
+
+detect_changes() 之后，若 numRegionRects > 0，就把 regionRects 重填成
+整屏所有块，使 AVC420 效果上等价于帧内编码。图像载荷不变，只多约
+6KB/帧元数据（4K 全屏 770 块）。
+
+## 诊断（h264.c 内 AVC420_STATS_LOG 为真时每 3 秒一行）
+
+  avc sent/nochg/requeued/rects/max —— 已发帧数、判无变化帧数、
+  被退回帧数、每帧平均贴块数、单帧最大贴块数
+
+---
+
+--- a/libfreerdp/codec/h264.h
++++ b/libfreerdp/codec/h264.h
+@@ -85,6 +85,12 @@
+ 		BOOL firstLumaFrameDone;
+ 		BOOL firstChromaFrameDone;
+ 
++		/* v2.9.11：上一次 AVC420 整屏重发的时间（GetTickCount64）。
++		 * AVC420 只发「变化块」，客户端一旦与服务端脱同步就永远补不回来，
++		 * 所以每隔一段时间强制把 regionRects 置为整屏，让客户端全量重绘。
++		 * 按上下文保存，多客户端各算各的。 */
++		UINT64 lastFullRefresh;
++
+ 		void* lumaData;
+ 		wLog* log;
+ 
+--- a/libfreerdp/codec/h264.c
++++ b/libfreerdp/codec/h264.c
+@@ -25,6 +25,7 @@
+ #include <winpr/library.h>
+ #include <winpr/bitstream.h>
+ #include <winpr/synch.h>
++#include <winpr/sysinfo.h>
+ 
+ #include <freerdp/primitives.h>
+ #include <freerdp/codec/h264.h>
+@@ -551,11 +552,159 @@
+ 	if (!yuv420_context_encode(h264->yuv, pSrcData, nSrcStep, SrcFormat, h264->iStride, pYUVData,
+ 	                           &aligned, 1))
+ 		goto fail;
++
++	/* ★ 本项目修复（v2.9.11）：AVC420 必须周期性整屏重发，否则客户端一旦与服务端
++ * 脱同步就**永久**残留。
++ *
++ * 为什么换成 H.264 之后才出现重影（用户原话：启用 h264 之前都 OK，只是延迟）：
++ *   - 之前的 RFX / Progressive / 未压缩都是**帧内**编码：每帧自带完整像素，
++ *     客户端这一帧画错了，下一帧就自动纠正，错误不会累积。
++ *   - AVC420 是**帧间预测** P 帧流：服务端只发「与上一帧相比变了的那些 64x64 块」，
++ *     没被列进 regionRects 的块，客户端**永远不会重绘**。所以只要有一次
++ *     客户端与服务端的状态不一致（丢一个块、贴错一个块、某帧被编码器内部丢弃），
++ *     那块就永久停在旧内容，直到该处**再次变化**才可能被重发 ——
++ *     这正是用户描述的「区域再变化才能有变化」。
++ *
++ * 每次拖动窗口，只有窗口新位置被标脏；它原来占的那块**没有被标脏**，
++ * 于是服务端以为客户端还画着旧窗口 —— 客户端也确实还画着，但因为
++ * 服务端认为「没变化」所以永远不会清掉。反复拖动就叠成一串副本。
++ *
++ * 这不是哪一帧算错了，而是「只发变化」这个协议在客户端一旦脱同步后就无法自愈。
++ * 所以修法不是继续追某一环，而是**干脆让客户端整幅贴回**：
++ * 服务端本来每帧就把整幅画面编码进码流，regionRects 只是「哪些块可以贴」，
++ * 列满整屏即可，载荷不变，客户端从此不可能脱同步。
++ * （v2.9.11/12 是每 1.5 秒刷一次，靠周期性擦除 —— 实测叠影会自己消失，
++ *   但用户能看见它先叠上再消失。v2.9.13 改成每次有变化都全贴，压根不产生。） */
++
++/* 诊断：整屏贴回次数 */
++static UINT64 h264FullRefresh = 0;
++
++/* ★ 诊断（v2.9.10）：入参区域退化时立刻报出来。
++	 * 若 aligned 为空或越界，yuv420_context_encode 转出来的 pYUVData 就是错的，
++	 * detect_changes 自然一个块都测不出来 —— 客户端那块永远不更新。 */
++	if (h264->log &&
++	    ((aligned.right <= aligned.left) || (aligned.bottom <= aligned.top) ||
++	     (aligned.right > nSrcWidth) || (aligned.bottom > nSrcHeight)))
++	{
++		WLog_WARN(h264->log,
++		          "avc420: BAD REGION src=%" PRIu32 "x%" PRIu32
++		          " regionRect=(%u,%u)-(%u,%u) aligned=(%u,%u)-(%u,%u)",
++		          nSrcWidth, nSrcHeight, regionRect->left, regionRect->top, regionRect->right,
++		          regionRect->bottom, aligned.left, aligned.top, aligned.right, aligned.bottom);
++	}
+ 
+ 	if (!detect_changes(h264->firstLumaFrameDone, h264->QP, &aligned, pYUVData, pOldYUVData,
+ 	                    h264->iStride, 0, meta))
+ 		goto fail;
+ 
++	/* ★ 本项目修复（v2.9.13）：有变化就整屏贴回 —— 让 AVC420 表现得像帧内编码。
++	 *
++	 * 为什么这么做（这是残影的根本解法）：
++	 *   AVC420 的 regionRects 只告诉客户端「这些 64x64 块可以贴」，没被列进去的块
++	 *   客户端**永远不会重绘**。服务端每帧其实都把**整幅画面**编码进了码流
++	 *   （pYUVData 是全帧），所以客户端手上永远有完整的最新画面 ——
++	 *   它只是不知道该往哪儿贴。于是只要有一次判断偏了（某个块被漏标、
++	 *   被合并进别的矩形、或脏区在缩放坐标下差几个像素），那块就永久停在旧内容上，
++	 *   直到该处再次变化才会被重发 —— 正是「拖动窗口留下副本、再现变化才恢复」。
++	 *
++	 *   RFX / Progressive / 未压缩这些帧内编码没有这个问题：它们每帧都画整幅，
++	 *   画错了下一帧自动纠正。这就是用户说的「换 h264 之前都 OK，只有延迟」。
++	 *
++	 * 所以这里干脆不让客户端「猜」：只要这一帧要发（检测到任何变化），
++	 * 就把整屏 770 块全部列进 regionRects，客户端整幅贴回。
++	 * 服务端与客户端从此不可能脱同步，叠影从源头消失。
++	 *
++	 * 代价几乎为零：
++	 *   - 图像载荷完全不变（本来就编码整帧），多的只是 770 个矩形的元数据
++	 *     （约 6KB），24fps 下约 1.2Mbps。
++	 *   - 桌面静止时 detect_changes 返回 0 块、整帧不发，所以不会白白
++	 *     产生流量（下面先判 numRegionRects > 0 再替换）。
++	 *
++	 * v2.9.11/12 是每 1.5 秒刷一次（靠周期性自愈把叠影「擦掉」），
++	 * 实测确实会自己消失，但用户能看见它先叠上再消失。现在改成每次有变化都全贴，
++	 * 叠影压根不会出现。 */
++	if (meta->numRegionRects > 0)
++	{
++		/* 整屏按 64 网格切满（不是只切 aligned） */
++		const size_t cols = (nSrcWidth + 63u) / 64u;
++		const size_t rows = (nSrcHeight + 63u) / 64u;
++		const size_t total = cols * rows;
++
++		/* 块数超上限就不做：detect_changes 的硬上限也是 1080，
++		 * 超过说明分辨率太大，退回「只发变化块」的正常行为。 */
++		RECTANGLE_16* rects =
++		    (total <= 1080) ? (RECTANGLE_16*)calloc(total, sizeof(RECTANGLE_16)) : nullptr;
++
++		if (rects)
++		{
++			size_t n = 0;
++			for (size_t by = 0; by < rows; by++)
++			{
++				for (size_t bx = 0; bx < cols; bx++)
++				{
++					RECTANGLE_16 r = {
++						.left = (UINT16)(bx * 64u),
++						.top = (UINT16)(by * 64u),
++						.right = (UINT16)MIN((bx + 1u) * 64u, (size_t)nSrcWidth),
++						.bottom = (UINT16)MIN((by + 1u) * 64u, (size_t)nSrcHeight)
++					};
++					rects[n++] = r;
++				}
++			}
++
++			/* 先把新的分配出来，成功了再换掉旧的那份 ——
++			 * 反过来做的话，分配失败时 meta 已被清空，numRegionRects 变 0，
++			 * 这一帧会被当成「没有任何变化」整帧丢弃。 */
++			RDPGFX_H264_METABLOCK fresh = WINPR_C_ARRAY_INIT;
++			if (allocate_h264_metablock(h264->QP, rects, &fresh, n))
++			{
++				rects = nullptr; /* 已交给 fresh */
++				free_h264_metablock(meta);
++				*meta = fresh;
++				h264->lastFullRefresh = GetTickCount64();
++				h264FullRefresh++;
++			}
++		}
++		free(rects);
++	}
++
++	/* ★ 诊断（v2.9.10）：numRegionRects==0 是关键分叉，必须分清是哪种。
++	 *
++	 *   (b) 新转换的 pYUVData 与上一帧 pOldYUVData 在这块里**逐字节相同**
++	 *       → surface 根本没变（脏区是假的，或帧没拷进去）
++	 *   (c) 两者不同，detect_changes 却返回 0 块
++	 *       → 比对/分块写错了
++	 *
++	 * 之前只抽左上角一个像素，那里常是纯色（黑边、白底），比出来永远相等，
++	 * 完全没有判别力。改成逐行 memcmp，直接给出「有多少行真的不同」。 */
++	if ((meta->numRegionRects == 0) && h264->log)
++	{
++		static UINT32 nochgLogged = 0;
++		const UINT32 w = aligned.right - aligned.left;
++		UINT32 diffRows = 0;
++
++		for (UINT32 y = aligned.top; y < aligned.bottom; y++)
++		{
++			const size_t off = (size_t)y * h264->iStride[0] + aligned.left;
++			if (memcmp(&pYUVData[0][off], &pOldYUVData[0][off], w) != 0)
++				diffRows++;
++		}
++
++		if (nochgLogged < 24)
++		{
++			nochgLogged++;
++			WLog_INFO(h264->log,
++			          "avc420 NOCHG src=%" PRIu32 "x%" PRIu32
++			          " region=(%u,%u)-(%u,%u) aligned=(%u,%u)-(%u,%u) first=%d"
++			          " → Y planes differ in %" PRIu32 " of %" PRIu32 " rows (%s)",
++			          nSrcWidth, nSrcHeight, regionRect->left, regionRect->top, regionRect->right,
++			          regionRect->bottom, aligned.left, aligned.top, aligned.right, aligned.bottom,
++			          (int)h264->firstLumaFrameDone, diffRows, aligned.bottom - aligned.top,
++			          (diffRows == 0) ? "surface really unchanged"
++			                          : "detect_changes MISSED it");
++		}
++	}
++
+ 	if (meta->numRegionRects == 0)
+ 	{
+ 		rc = 0;

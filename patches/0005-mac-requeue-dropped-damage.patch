@@ -1,0 +1,197 @@
+修复：编码器丢帧退回的脏区被无条件 clear 抹掉（拖窗口留残影 / 局部画面卡在旧样子）
+
+## 现象
+
+拖动窗口或持续操作后，客户端上：
+  - 同一窗口沿移动方向留下一串重叠副本（残影累积）
+  - 某块区域停在旧画面，周围正常
+  - 该处「再变化一次」才恢复
+  - 每次不一样，无法用固定坐标复现
+
+## 根因
+
+AVC420 是整帧参考、只发变化块的 P 帧流，每一帧都不能缺。
+
+  1. VideoToolbox 被码率控制丢弃一帧 → avc420_compress() 返回 2
+     （v2.9.1 在 h264_videotoolbox.m 里补的 compressDropped 生效）
+  2. shadow_client_send_avc420() 把那块矩形退回 surface->invalidRegion，
+     约定「采集端看到非空就再发一帧」（shadow_client.c 里的 rc == 2 分支）
+  3. 但 mac_shadow_send_frame() 在 frame_update() 返回后**无条件**
+     region16_clear(&surface->invalidRegion)，把退回的脏区一起抹掉了
+  4. Mac 主循环只等 mac->frameEvent，invalidRegion 非空不会唤醒它
+
+结果：那块区域永久停在客户端旧画面，直到桌面该处再次变化才重新入队。
+       对应「区域再变化才能有变化」；又因少一帧后该区域参考一直是旧的，
+       拖窗时旧位置的重绘丢失就累积成残影。
+
+Windows 后端为此专门检查过（win_shadow.c 里 pending = !region16_is_empty(...)），
+Mac 后端漏了这一步。
+
+## 修法
+
+frame_update() 之后先看编码器有没有退回：
+
+  有 → 把那些矩形搬回 mac->pending，并 SetEvent(mac->frameEvent) 唤醒主循环
+  无 → 才 region16_clear()
+
+顺带：mac->frame 为空时不提前清空 mac->pending（原来会丢脏区）。
+
+## 诊断
+
+日志每 5s 一行新增 requeued N：
+  fps: camera 22.9, sent 22.9, avg cost 12.04 ms, wanted 24, requeued 0
+该数不为 0 即说明确实发生过编码器丢帧。
+
+## 涉及文件
+
+  server/shadow/shadow_encoder.h          新增 statsRequeued 计数器
+  server/shadow/shadow_client.c           rc == 2 分支自增 statsRequeued
+  server/shadow/Mac/mac_shadow.c          include 内部头、新增
+                                          mac_shadow_encoder_requeued()、
+                                          改写 send_frame 尾部的清空逻辑、
+                                          fps 日志加 requeued 字段
+
+--- a/server/shadow/shadow_encoder.h
++++ b/server/shadow/shadow_encoder.h
+@@ -82,6 +82,16 @@
+ 	UINT32 statsMaxInFlight;
+ 	UINT64 statsHeld;
+ 	UINT64 statsLogged;
++
++	/* 编码器把脏区退回的次数（avc420_compress 返回 2）。
++	 * 码率控制丢弃一帧时，那块画面没有进码流，必须由采集端再发一次，
++	 * 否则客户端那一块永远停在旧画面上（AVC420 是整帧参考的 P 帧流）。
++	 * 计数器是为了让「到底有没有发生丢帧」变成可测量的事实：
++	 * 这个数恒为 0，就说明局部不更新的成因不在这里。 */
++	UINT64 statsRequeued;
+ 
+ 	/* GFX RFX dirty tile skipping (shadow_rfx_dirty.c) ... */
+ 	BYTE* gfxSnapshot;
+--- a/server/shadow/shadow_client.c
++++ b/server/shadow/shadow_client.c
+@@ -1711,6 +1711,7 @@
+ 		if (surface &&
+ 		    !region16_union_rect(&(surface->invalidRegion), &(surface->invalidRegion), &regionRect))
+ 			return FALSE;
++		encoder->statsRequeued++;
+ 	}
+ 	else if (rc > 0)
+ 	{
+--- a/server/shadow/Mac/mac_shadow.c
++++ b/server/shadow/Mac/mac_shadow.c
+@@ -48,6 +48,10 @@
+ #include "mac_shadow.h"
+ 
++/* 需要读 encoder->statsRequeued，而 rdpShadowEncoder 在公开头里只有前置声明
++ * （不完整类型）。shadow_encoder.h 是 server/shadow 的内部头，同目录可见。 */
++#include "../shadow_encoder.h"
++
+ #include "mac_capture.h"
+ 
+@@ -1207,6 +1211,25 @@
++/* 所有客户端的编码器一共退回了几次脏区。
++ * 单调递增的计数器，调用方取前后差值就知这一轮有没有脏区没进码流。 */
++static UINT64 mac_shadow_encoder_requeued(rdpShadowServer* server)
++{
++	UINT64 total = 0;
++
++	WINPR_ASSERT(server);
++	ArrayList_Lock(server->clients);
++	const size_t count = ArrayList_Count(server->clients);
++	for (size_t x = 0; x < count; x++)
++	{
++		const rdpShadowClient* client = (rdpShadowClient*)ArrayList_GetItem(server->clients, x);
++		if (client && client->encoder)
++			total += client->encoder->statsRequeued;
++	}
++	ArrayList_Unlock(server->clients);
++	return total;
++}
++
+ static void mac_shadow_send_frame(macShadowSubsystem* mac)
+ {
+ 	rdpShadowServer* server = mac->common.server;
+@@ -1219,9 +1242,11 @@
+ 	EnterCriticalSection(&mac->frameLock);
+ 	CVPixelBufferRef frame = mac->frame;
+ 	if (frame)
++	{
+ 		CVPixelBufferRetain(frame);
+-	(void)region16_copy(&region, &mac->pending);
+-	region16_clear(&mac->pending);
++		/* 只有真有帧要处理时才消费 pending：没有帧时清掉等于把脏区丢了 */
++		(void)region16_copy(&region, &mac->pending);
++		region16_clear(&mac->pending);
++	}
+ 	LeaveCriticalSection(&mac->frameLock);
+ 
+@@ -1274,6 +1299,9 @@
+ 	(void)CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+ 
++	/* 这一帧有脏区没能进码流时，必须由采集端再发一次 */
++	const UINT64 requeuedBefore = mac_shadow_encoder_requeued(server);
++
+ 	ArrayList_Lock(server->clients);
+ 	if (ArrayList_Count(server->clients) > 0)
+ 		shadow_subsystem_frame_update(&mac->common);
+@@ -1288,10 +1316,45 @@
+-	/* 本轮脏区已经送到客户端（frame_update 是同步栅栏，返回即已发出），
+-	 * 必须清掉，否则 invalidRegion 会无限累积。 */
+-	EnterCriticalSection(&surface->lock);
+-	region16_clear(&surface->invalidRegion);
+-	LeaveCriticalSection(&surface->lock);
++	/* 有退回 → 搬回 mac->pending 等下一轮重发，绝不 clear；
++	 * 无     → 才是真的都发出去了，可以清空。 */
++	const BOOL requeued = (mac_shadow_encoder_requeued(server) != requeuedBefore);
++	if (requeued)
++		mac->statRetriedFrames++;
++
++	EnterCriticalSection(&surface->lock);
++	if (requeued)
++	{
++		RECTANGLE_16* rects = nullptr;
++		UINT32 count = 0;
++
++		/* 拷一份再操作：搬完就 clear，指针不能留给后面用 */
++		const RECTANGLE_16* src = region16_rects(&surface->invalidRegion, &count);
++		if (count > 0)
++		{
++			rects = (RECTANGLE_16*)calloc(count, sizeof(RECTANGLE_16));
++			if (rects)
++				memcpy(rects, src, count * sizeof(RECTANGLE_16));
++		}
++
++		region16_clear(&surface->invalidRegion);
++		LeaveCriticalSection(&surface->lock);
++
++		EnterCriticalSection(&mac->frameLock);
++		for (UINT32 x = 0; rects && (x < count); x++)
++			(void)region16_union_rect(&mac->pending, &mac->pending, &rects[x]);
++		LeaveCriticalSection(&mac->frameLock);
++
++		free(rects);
++
++		/* 主循环只等 frameEvent：不唤醒的话这些脏区要等到桌面下次变化才发 */
++		(void)SetEvent(mac->frameEvent);
++	}
++	else
++	{
++		region16_clear(&surface->invalidRegion);
++		LeaveCriticalSection(&surface->lock);
++	}
+ 
+ 	{
+ 		const UINT64 nowMs = GetTickCount64();
+@@ -1303,15 +1366,18 @@
++			/* requeued 不等于 0 就说明确实发生过编码器丢帧 */
+ 			WLog_INFO(TAG,
+-			          "fps: camera %.1f, sent %.1f, avg cost %.2f ms, wanted %" PRIu32
+-			          " (over %" PRIu64 " ms)",
++			          "fps: camera %.1f, sent %.1f, avg cost %.2f ms, wanted %" PRIu32
++			          ", requeued %" PRIu64 " (over %" PRIu64 " ms)",
+ 			          (double)mac->statCameraFrames * 1000.0 / (double)dt,
+ 			          (double)mac->statSentFrames * 1000.0 / (double)dt,
+-			          (double)mac->statCostUs / 1000.0 / (double)n, mac_shadow_fps(), dt);
++			          (double)mac->statCostUs / 1000.0 / (double)n, mac_shadow_fps(),
++			          mac->statRetriedFrames, dt);
++			mac->statRetriedFrames = 0;
