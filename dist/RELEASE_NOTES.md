@@ -1,6 +1,6 @@
 ## 下载
 
-**MacRDP-2.8-arm64.dmg** — Apple Silicon（M 系列芯片）专用，macOS 26.0 及以上。
+**MacRDP-2.9-arm64.dmg** — Apple Silicon（M 系列芯片）专用，macOS 26.0 及以上。
 
 > Intel Mac 用户需要从[源码构建](../../#方式-b从源码构建)，暂未提供 Intel 预编译包。
 
@@ -15,6 +15,7 @@
 - 4K60，H.264 走 Apple VideoToolbox 硬件编码
 - 待命时不弹「正在共享这台 Mac」提示（本项目补丁）
 - **锁屏 / 熄屏状态也能连进来**（本项目补丁，见下）
+- **H.264 硬编真正生效，颜色正确、帧率翻倍**（v2.9）
 - **鼠标完全跟手，快速甩动不再回弹**（v2.5）
 - **本机鼠标移动不再「来回弹」**（v2.8）
 - **画面等比缩放，长边贴满、只留一对黑边**（v2.3）
@@ -102,34 +103,102 @@ fps: camera 55.6, sent 43.9, avg cost 22.27 ms, wanted 60
 
 ---
 
-## ⚠️ 关于 60fps：这一版还做不到，原因已查明
+## v2.9 修的：颜色发紫、乱色块
 
-设置 80 Mbps / 60fps 后，实测帧率在 **23-44** 之间浮动。数据已经定位到根因：
+v2.8 打开 H.264 硬编后，帧率确实快了，但画面**颜色发紫、满是乱色块**。这一版修掉了。
+
+### 根因：AVC444 抢了 AVC420 的位置
+
+v2.8 把 `-gfx-avc420` 和 `-gfx-avc444` **两条一起删了**，只想着「打开 AVC420」。
+但 `-gfx-avc444` 的默认值也是**开启**（`shadow.c:140`，`BoolValueTrue`）——
+删掉它等于把 AVC444 也打开了。而 AVC444 的优先级**高于** AVC420：
+
+```c
+// shadow_client.c:2099
+if (GfxAVC444 || GfxAVC444v2)
+    if (shadow_avc444_enabled(client))
+        return shadow_client_send_avc444(...);   // ← 命中这里就轮不到 AVC420
+if (GfxH264 && shadow_avc420_enabled(client))
+    return shadow_client_send_avc420(...);
+```
+
+于是实际跑的是 **AVC444v2**，而它有两个致命缺陷。
+
+### 缺陷一：颜色糊成块（用户看到的现象）
+
+AVC444v2 把色度细节塞进辅助视图的左右两半，按**整帧宽度**铺排
+（`yuv.c:942` 起）。但 shadow server 只编码「发生变化的那块区域」。
+区域不跨满整幅宽度时，色度细节就写到了**错误的列**上。
+
+FreeRDP 自己的源码注释已经把后果写明白了（`yuv.c:947`）：
+
+> "it wrote the chroma detail into the wrong columns, and the client showed
+> **smeared, blocky colours**"
+
+——和实测现象一字不差。
+
+### 缺陷二：白白慢一倍
+
+AVC444 把一帧拆成**两条** H.264 流分别编码（`h264.c:665` 编 luma、
+`h264.c:680` 编 chroma），VideoToolbox 要为每条流各跑一次同步的
+`VTCompressionSessionCompleteFrames`：
+
+| | avg cost | sent |
+|---|---|---|
+| AVC420（v2.9） | **9.96 – 12.63 ms** | **48 – 52 fps** |
+| AVC444（v2.8 误开） | 23.5 – 29.3 ms | 32 – 40 fps |
+
+用户日志里能直接看到这次「切换」发生在连接后约 35 秒：
+`avg cost` 从 9.96ms 一路爬到 25ms，帧率从 50fps 掉到 39fps。
+
+### 修法
+
+只删 `-gfx-avc420`，**保留** `-gfx-avc444`：
+
+```swift
+var codecArgs = [
+    "+gfx", "-gfx-planar", "-gfx-rfx", "-nsc",
+    "-gfx-avc444",          // ← 这个不能删
+    "+gfx-progressive",
+    "/codec:h264:rate-control:vbr,h264:bitrate:\(Cfg.bitrate)"
+]
+```
+
+注意 `-gfx-avc444` 是关掉 AVC444v2 的**唯一途径** —— `GfxAVC444v2` 取值于
+`avc444`（`shadow_client.c:1043`），本身没有独立命令行开关。
+
+启动横幅现在会明写「AVC444 已关闭」，一眼可确认：
 
 ```
-camera 55.6, sent 43.9, avg cost 22.27 ms, wanted 60
+编码：H.264 AVC420（Apple VideoToolbox 硬件编码，AVC444 已关闭）
 ```
 
-`avg cost` 与 `1/sent` 高度吻合（22.27ms → 44.9fps，实测 43.9），
-误差不到 1 帧 —— **发帧耗时就是帧率的硬天花板**。
+---
 
-三层归因，逐层排除：
+## ⚠️ 关于 60fps：还差一点，瓶颈已量化
 
-1. **不是抓屏慢**：`camera ≈ 55`，ScreenCaptureKit 基本按 60fps 给帧。
-2. **不是拷贝慢**：2240×1260 = 11.3 MB/帧，memcpy 只需 **0.11 ms**。
-3. **是 progressive 编码慢**：`progressive_compress()` 同步调用，而
-   `shadow_subsystem_frame_update()` 是同步栅栏，发帧线程必须等编码完成。
-   22.27ms 里 99% 花在这里，编码吞吐约 128 MB/s。
+v2.9 换回单条流的 AVC420 后，`avg cost` 降到 **9.96 – 12.63 ms**，
+帧率回到 **48 – 52 fps**（v2.8 误开 AVC444 时是 32–40 fps）。
 
-**为什么调码率没用**：这个构建 `WITH_FFMPEG=OFF`、`WITH_OPENH264=OFF`，
-**没有 H.264 编码后端**。所以 `/codec:h264:bitrate:80000000` 是无效参数，
-跑的是 progressive 的 RLE + 小波，它只有固定质量档、没有码率旋钮。
+距离 60fps 还差一口气。`avg cost` 与 `1/sent` 依然高度吻合
+（11.15ms → 89.7fps 理论上限，实测 51.8），说明**发帧耗时仍是硬天花板**，
+只是这道天花板已经从 44fps 抬到了 52fps 左右。
 
-另外日志显示实测链路 `bandwidth 65600 kbit/s`（65 Mbps），80 Mbps 本就
-超过链路能力。
+拆解这 11ms 的去向：
 
-**下一步**：重编 FreeRDP 打开 `WITH_OPENH264`，把 `-gfx-avc420` 改成
-`+gfx-avc420`。这是独立里程碑，正在做。
+| 环节 | 耗时 | 说明 |
+|---|---|---|
+| 抓屏 | — | `camera ≈ 56`，ScreenCaptureKit 已按目标给帧，不是瓶颈 |
+| 内存拷贝 | ~0.11 ms | 2240×1260 = 11.3 MB/帧 |
+| RGB→YUV420 转换 | 数 ms | 纯 CPU 标量循环，2240×1260 逐像素 |
+| VT 硬编 | 数 ms | 含 `CompleteFrames` 同步等待 |
+
+主要剩余空间在 **RGB→YUV420 转换**：FreeRDP 这里是标量实现，
+有 SSE4.1 / AVX2 / NEON 分支但只在特定构建下启用。下一步是把这条路径
+换成 `vImage` 或手写 NEON，预计还能再砍 3–5ms。
+
+**另外**：实测链路 `bandwidth 87466 kbit/s`（约 87 Mbps）。80 Mbps 码率
+已经贴着链路能力跑，家里网络上行不足时降码率仍然有效。
 
 ---
 

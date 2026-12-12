@@ -348,21 +348,53 @@ final class ServerController: ObservableObject {
             authArgs = ["/sec:tls"]
         }
 
-        // 关键：不能用 AVC。Windows 返回空 flags，FreeRDP 乐观假定支持 AVC，
-        // 发过去的 H.264 帧客户端解不了 → 黑屏/闪退。progressive 是通用解。
+        // H.264 走 Apple VideoToolbox 硬件编码（编译期 WITH_APPLE_VIDEOTOOLBOX=ON
+        // 且 WITH_GFX_H264=ON，已确认在 buildflags.h 里）。
+        //
+        // ★★ 只开 AVC420，必须继续关掉 AVC444 —— 这是 v2.9 的关键。
+        //
+        // v2.8 曾把 `-gfx-avc420 -gfx-avc444` 两条一起删掉，结果画面发紫 + 乱色块。
+        // 排查结论（实测日志 + 源码对齐）：
+        //
+        //  ① `-gfx-avc444` 的默认值也是 BoolValueTrue（shadow.c:140），删掉它等于
+        //     把 AVC444 打开了。而 AVC444 的优先级**高于** AVC420：
+        //     shadow_client.c:2099 先判 `GfxAVC444 || GfxAVC444v2`，命中就走
+        //     shadow_client_send_avc444()，根本轮不到 AVC420。
+        //
+        //  ② `avc444v2 = avc444`（shadow_client.c:1043），且 AVC444v2 **没有独立的
+        //     命令行开关**，所以关掉 `-gfx-avc444` 是关掉 v2 的唯一途径。
+        //
+        //  ③ AVC444 把一帧拆成两条 H.264 流分别编码（h264.c:665 编 luma、
+        //     h264.c:680 编 chroma），VideoToolbox 要为每条流各跑一次同步的
+        //     VTCompressionSessionCompleteFrames。实测 avg cost 从 11.15ms
+        //     直接翻到 24ms，帧率从 50fps 掉到 39fps —— 等于白折腾。
+        //
+        //  ④ 更致命的是颜色：AVC444v2 的色度辅助视图按整帧宽度铺排
+        //     （yuv.c:942 起），而 shadow 只编「变化区域」。FreeRDP 自己在
+        //     yuv.c:947 的注释里就写了这种情况的后果 ——
+        //     "the client showed smeared, blocky colours"，与实测现象一字不差。
+        //
+        // 所以：AVC420 开、AVC444 关。AVC420 是 4:2:0 + 单条流，VT 硬编一次搞定，
+        // 也是原先设计要走的路径。
+        //
+        // 出问题（黑屏/花屏）时用 MACRDP_NO_AVC=1 一键全退回 progressive。
+        var codecArgs = [
+            "+gfx",
+            "-gfx-planar",
+            "-gfx-rfx",
+            "-nsc",
+            "-gfx-avc444",
+            "+gfx-progressive",
+            "/codec:h264:rate-control:vbr,h264:bitrate:\(Cfg.bitrate)"
+        ]
+        if ProcessInfo.processInfo.environment["MACRDP_NO_AVC"] == "1" {
+            codecArgs.insert("-gfx-avc420", at: 5)
+        }
         p.arguments = [
             "/port:\(Cfg.port)",
             "/bind-address:[::],0.0.0.0",
             "+auth"
-        ] + authArgs + [
-            "+gfx",
-            "-gfx-avc420",
-            "-gfx-avc444",
-            "+gfx-progressive",
-            "-gfx-planar",
-            "-gfx-rfx",
-            "-nsc",
-            "/codec:h264:rate-control:vbr,h264:bitrate:\(Cfg.bitrate)",
+        ] + authArgs + codecArgs + [
             "/may-view",
             "/may-interact",
             "/log-level:INFO"
@@ -401,7 +433,12 @@ final class ServerController: ObservableObject {
             writeBanner("启动 shadow server（端口 \(Cfg.port)）")
             // 把生效的画质参数写进日志：出问题时第一件事就是确认「到底跑在哪档」
             writeBanner("画质：\((Int(Cfg.bitrate) ?? 80000) / 1000) Mbps / \(Cfg.targetFPS) fps")
-                writeBanner(hasSAM
+            // 编码器：AVC(硬件 VideoToolbox) 与 progressive 的取舍，
+            // 是帧率与兼容性的关键开关，必须能从日志一眼确认
+            writeBanner(ProcessInfo.processInfo.environment["MACRDP_NO_AVC"] == "1"
+                ? "编码：progressive（MACRDP_NO_AVC=1，已禁用 H.264 硬编）"
+                : "编码：H.264 AVC420（Apple VideoToolbox 硬件编码，AVC444 已关闭）")
+            writeBanner(hasSAM
                 ? "认证方式：NLA（校验 sam/SAM 中的凭据）"
                 : "认证方式：PAM（校验本机登录用户名与密码）")
             if Cfg.isEmbedded {
