@@ -66,9 +66,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.9.13</string>
+	<string>3.0</string>
 	<key>CFBundleVersion</key>
-	<string>24</string>
+	<string>30</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>

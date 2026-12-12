@@ -37,7 +37,7 @@ patch -p1 < 0001-mac-shadow-full.patch
 | `0001-mac-shadow-full.patch` | **全量**：按需抓屏 / 熄屏可连 / 唤醒显示器 / 抓屏重试 / 等比缩放补黑边 / 指针坐标换算 / 光标回声抑制 / 帧率取证 | v2.1 – v2.8 |
 | `0004-mac-videotoolbox-drop.patch` | VideoToolbox 丢帧未标记（`compressDropped`） | v2.9.1 |
 | `0005-mac-requeue-dropped-damage.patch` | 编码器退回的脏区被无条件 clear 抹掉 → 搬回 `mac->pending` 并唤醒主循环 | v2.9.5 |
-| `0006-mac-avc420-fullpaste.patch` | **AVC420 有变化就整屏贴回 `regionRects`** —— 残影根治 | v2.9.6 – v2.9.13 |
+| `0006-mac-avc420-fullpaste.patch` | **AVC420 有变化就整屏贴回 `regionRects`** —— 残影根治。用自适应网格绕开协议上限 `RDPGFX_MAX_META_REGION_COUNT = 1080`，4K 自动用 128px 步长 | v2.9.6 – v3.0 |
 
 `0001` 含以下 5 个文件：
 
@@ -75,8 +75,23 @@ if (meta->numRegionRects > 0)
 UINT64 lastFullRefresh;
 ```
 
-> 踩坑记录：反过来写（先 `free_h264_metablock` 再 `allocate`）会在一失败时
+> 踩坑记录之一：反过来写（先 `free_h264_metablock` 再 `allocate`）会在分配失败时
 > 让 `numRegionRects == 0`，该帧被当作「无变化」整帧丢弃，客户端直接卡死。
+
+> 踩坑记录之二（v3.0）：块数上限 **1080 是协议常量**，不是性能取舍 ——
+> ```c
+> // channels/rdpgfx/rdpgfx_common.h:47
+> #define RDPGFX_MAX_META_REGION_COUNT 1080
+> ```
+> 服务端写入与客户端解码两头硬校验。曾误改成 16384，4K（2040 块）被
+> `rdpgfx_write_h264_metablock()` 以 `error 87` 拒绝 → 一帧都发不出去 →
+> Windows 端报 **904**，连不进来。
+>
+> 正解是**自适应网格**：`regionRects` 的矩形不必是 64×64（那只是编码块粒度），
+> 块数超了就放大步长 —— 4K 用 128px 网格 = 30×17 = 510 块，覆盖率仍 100%。
+>
+> **两条教训**：① 抄一个魔数前必须确认它在原处的语义；
+> ② 别把协议常量当可调参数。
 
 ---
 

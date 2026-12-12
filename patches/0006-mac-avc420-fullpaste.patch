@@ -1,21 +1,55 @@
-修复：AVC420 残影 —— 有变化就整屏贴回 regionRects（v2.9.6 ~ v2.9.13）
+修复：AVC420 残影 —— 整屏贴回 regionRects（自适应网格，4K 可用）
 
-## 根因
+v3.0 是这个问题的终结版。三层机制 + 两次走错的记录，都在这里。
 
-AVC420 是帧间预测 P 帧流。服务端每帧都把整幅画面编码进码流，
-regionRects 只是告诉客户端「这些 64x64 块可以贴」。没被列进去的块
-客户端永远不重绘 —— 拖动窗口时原位置没被标脏，就永久残留成叠影。
+## 根因一：AVC420 是帧间编码，未列出的块客户端永不重绘
 
-## 修法
+服务端每帧都把整幅画面编码进码流，regionRects 只是告诉客户端
+「这些块你可以贴」。拖动窗口时只有新位置被标脏，原位置没标脏 →
+服务端以为客户端还画着旧窗口，永不发指令清除 → 叠成一串副本，
+且该处「再变化一次才恢复」。
 
-detect_changes() 之后，若 numRegionRects > 0，就把 regionRects 重填成
-整屏所有块，使 AVC420 效果上等价于帧内编码。图像载荷不变，只多约
-6KB/帧元数据（4K 全屏 770 块）。
+修法：只要有变化就把 regionRects 填满整屏，等价于帧内编码。
+图像载荷不变，只多约 6KB/帧元数据（4K 全屏）。
 
-## 诊断（h264.c 内 AVC420_STATS_LOG 为真时每 3 秒一行）
+## 根因二：装错了库（v2.9.15 才发现）
 
-  avc sent/nochg/requeued/rects/max —— 已发帧数、判无变化帧数、
-  被退回帧数、每帧平均贴块数、单帧最大贴块数
+版本串在 mac_shadow.c（libfreerdp-shadow-subsystem3.dylib），
+实际代码在 h264.c（libfreerdp3.dylib）。曾只更新前者、cp 路径又写错、
+错误被 2>/dev/null 吞掉 → 版本串是新的、代码是旧的，表现与「没修」一样。
+
+现在 package-dmg.sh 有代码级校验：直接查 libfreerdp3 里有没有
+"avc420 FULLPASTE ok"，不只看版本串。
+
+## 根因三：1080 是协议常量，不是性能取舍（v3.0 解决）
+
+  channels/rdpgfx/rdpgfx_common.h:47
+  #define RDPGFX_MAX_META_REGION_COUNT 1080
+
+服务端写入 / 客户端解码两头硬校验。曾误判成 detect_changes 的
+「块太多退化成单块」性能取舍，放大到 16384 → 4K(2040块) 被
+rdpgfx_write_h264_metablock 以 error 87 拒绝 → 一帧都发不出 →
+Windows 端报 904，连不进去。
+
+## 解法：自适应网格
+
+「不能超 1080 块」不等于「4K 不能整屏贴回」。regionRects 的矩形
+不必是 64x64 —— 那只是 AVC420 的编码块粒度。块数超了就放大步长：
+
+| 分辨率 | 64网格 | 自适应后 |
+|---|---|---|
+| 1920x1080 | 510 | step=64 → 510 ✅ |
+| 2560x1440 | 920 | step=64 → 920 ✅ |
+| 3840x2160 | 2040 | step=128 → 510 ✅ |
+| 5120x2880 | 3600 | step=128 → 920 ✅ |
+
+覆盖率仍 100%，叠影根治且完全合规。
+
+## 诊断日志
+
+  avc420 FULLPASTE ok: N rects at step S (C x R), src=WxH
+  avc420 FULLPASTE FAILED to allocate ...
+  avc420 FULLPASTE SKIPPED: calloc ... failed
 
 ---
 
@@ -44,7 +78,7 @@ detect_changes() 之后，若 numRegionRects > 0，就把 regionRects 重填成
  
  #include <freerdp/primitives.h>
  #include <freerdp/codec/h264.h>
-@@ -551,11 +552,159 @@
+@@ -551,11 +552,236 @@
  	if (!yuv420_context_encode(h264->yuv, pSrcData, nSrcStep, SrcFormat, h264->iStride, pYUVData,
  	                           &aligned, 1))
  		goto fail;
@@ -92,7 +126,7 @@ detect_changes() 之后，若 numRegionRects > 0，就把 regionRects 重填成
  	if (!detect_changes(h264->firstLumaFrameDone, h264->QP, &aligned, pYUVData, pOldYUVData,
  	                    h264->iStride, 0, meta))
  		goto fail;
- 
++
 +	/* ★ 本项目修复（v2.9.13）：有变化就整屏贴回 —— 让 AVC420 表现得像帧内编码。
 +	 *
 +	 * 为什么这么做（这是残影的根本解法）：
@@ -121,15 +155,54 @@ detect_changes() 之后，若 numRegionRects > 0，就把 regionRects 重填成
 +	 * 叠影压根不会出现。 */
 +	if (meta->numRegionRects > 0)
 +	{
-+		/* 整屏按 64 网格切满（不是只切 aligned） */
-+		const size_t cols = (nSrcWidth + 63u) / 64u;
-+		const size_t rows = (nSrcHeight + 63u) / 64u;
-+		const size_t total = cols * rows;
++		/* ★★ v2.9.16：用「自适应网格」把整屏切满，块数始终 <= 协议上限。
++		 *
++		 * 踩过的三个坑，按顺序记下来，别再重犯：
++		 *
++		 * 坑一（v2.9.13）：块数 guard 写成 `total <= 1080` 时，4K 原生
++		 *   surface（60x34 = 2040 块）一超就被**静默跳过**，客户端退回
++		 *   「只发变化块」，叠影在 4K 下复发。而 1080p(510)/2K(920) 都在
++		 *   线下，所以本地全过、换台机器才炸 —— 最坏的一种失效。
++		 *
++		 * 坑二（v2.9.14）：我误判 1080 是「detect_changes 的性能取舍」，
++		 *   改成 16384。结果协议层直接拒绝：
++		 *     rdpgfx_write_h264_metablock: unusually high number of
++		 *     update rectangles 2040 → error 87 (ERROR_INVALID_PARAMETER)
++		 *   因为 1080 是**协议常量**：
++		 *     channels/rdpgfx/rdpgfx_common.h:47
++		 *     #define RDPGFX_MAX_META_REGION_COUNT 1080
++		 *   服务端写入、客户端解码两头都硬校验，绝不能超。
++		 *
++		 * 坑三（本版）：但「不能超 1080」不等于「4K 不能整屏贴回」。
++		 *   矩形不必是 64x64 —— 那只是 AVC420 的**编码**块粒度。
++		 *   regionRects 只表示「客户端可以把这些矩形贴回去」，任意大小都行。
++		 *   所以块数超了就**放大网格步长**，直到装得下为止：
++		 *     4K: 2040 块(64px) → 540 块(128px)  ✅
++		 *   覆盖率仍是 100%，叠影照样根治。 */
++		/* 协议上限，抄自 channels/rdpgfx/rdpgfx_common.h:47 的
++		 * RDPGFX_MAX_META_REGION_COUNT。不直接 include 那个头是为了不让
++		 * libfreerdp(codec) 反向依赖 rdpgfx channel 模块。两边必须一致，
++		 * 超了会被 rdpgfx_write_h264_metablock 以 error 87 拒绝。 */
++		#define FULLPASTE_MAX_RECTS ((size_t)1080)
++		size_t step = 64;
++		size_t cols = 0;
++		size_t rows = 0;
 +
-+		/* 块数超上限就不做：detect_changes 的硬上限也是 1080，
-+		 * 超过说明分辨率太大，退回「只发变化块」的正常行为。 */
-+		RECTANGLE_16* rects =
-+		    (total <= 1080) ? (RECTANGLE_16*)calloc(total, sizeof(RECTANGLE_16)) : nullptr;
++		/* 逐级放大步长，直到块数落进协议上限。步长上限 = 整屏长边，
++		 * 保证最坏情况一定会收敛到 1 块。 */
++		for (;;)
++		{
++			cols = (nSrcWidth + step - 1u) / step;
++			rows = (nSrcHeight + step - 1u) / step;
++			if ((cols * rows) <= FULLPASTE_MAX_RECTS)
++				break;
++			if ((step >= (size_t)nSrcWidth) && (step >= (size_t)nSrcHeight))
++				break; /* 理论上到不了：1x1 块必然 <= 1080 */
++			step *= 2u;
++		}
++
++		const size_t total = cols * rows;
++		RECTANGLE_16* rects = (RECTANGLE_16*)calloc(total, sizeof(RECTANGLE_16));
 +
 +		if (rects)
 +		{
@@ -138,12 +211,16 @@ detect_changes() 之后，若 numRegionRects > 0，就把 regionRects 重填成
 +			{
 +				for (size_t bx = 0; bx < cols; bx++)
 +				{
-+					RECTANGLE_16 r = {
-+						.left = (UINT16)(bx * 64u),
-+						.top = (UINT16)(by * 64u),
-+						.right = (UINT16)MIN((bx + 1u) * 64u, (size_t)nSrcWidth),
-+						.bottom = (UINT16)MIN((by + 1u) * 64u, (size_t)nSrcHeight)
-+					};
++					/* 该块的像素范围，边缘块按实际尺寸裁剪。
++					 * UINT16 足够：surface 边长上限 UINT16_MAX。 */
++					const size_t x0 = bx * step;
++					const size_t y0 = by * step;
++					RECTANGLE_16 r = { .left = (UINT16)MIN(x0, (size_t)UINT16_MAX),
++						               .top = (UINT16)MIN(y0, (size_t)UINT16_MAX),
++						               .right =
++						                   (UINT16)MIN(x0 + step, (size_t)nSrcWidth),
++						               .bottom =
++						                   (UINT16)MIN(y0 + step, (size_t)nSrcHeight) };
 +					rects[n++] = r;
 +				}
 +			}
@@ -159,11 +236,45 @@ detect_changes() 之后，若 numRegionRects > 0，就把 regionRects 重填成
 +				*meta = fresh;
 +				h264->lastFullRefresh = GetTickCount64();
 +				h264FullRefresh++;
++				/* 诊断：步长与块数是这套方案的核心指标。
++				 * 4K 期望看到 step=128 / n=540；若仍是 64/2040 就会 error 87。 */
++				if (h264->log && ((h264FullRefresh % 300u) == 1u))
++				{
++					WLog_INFO(TAG,
++					          "avc420 FULLPASTE ok: %" PRIuPTR " rects at step %zu (%zu x %zu), "
++					          "src=%" PRIu32 "x%" PRIu32 ", total refreshes %" PRIu64,
++					          n, step, cols, rows, nSrcWidth, nSrcHeight,
++					          (UINT64)h264FullRefresh);
++				}
++			}
++			else if (h264->log)
++			{
++				static UINT32 fullPasteFailLogged = 0;
++				if (fullPasteFailLogged < 8)
++				{
++					fullPasteFailLogged++;
++					WLog_INFO(TAG,
++					          "avc420 FULLPASTE FAILED to allocate %" PRIuPTR
++					          " rects (src=%" PRIu32 "x%" PRIu32 ")",
++					          n, nSrcWidth, nSrcHeight);
++				}
++			}
++		}
++		else if (h264->log)
++		{
++			static UINT32 fullPasteAllocLogged = 0;
++			if (fullPasteAllocLogged < 8)
++			{
++				fullPasteAllocLogged++;
++				WLog_WARN(TAG,
++				          "avc420 FULLPASTE SKIPPED: calloc %" PRIuPTR " rects failed, src=%" PRIu32
++				          "x%" PRIu32 " — falling back to changed-blocks-only",
++				          total, nSrcWidth, nSrcHeight);
 +			}
 +		}
 +		free(rects);
 +	}
-+
+ 
 +	/* ★ 诊断（v2.9.10）：numRegionRects==0 是关键分叉，必须分清是哪种。
 +	 *
 +	 *   (b) 新转换的 pYUVData 与上一帧 pOldYUVData 在这块里**逐字节相同**

@@ -67,8 +67,78 @@ if ! strings "$SRC_LIB" 2>/dev/null | grep -q "$PATCH_PROBE"; then
 fi
 echo "✅ 源库含本项目补丁（${PATCH_PROBE}）"
 
+# v3.0：★ 4K 的真正解法，也是第一个稳定版。
+# 1080 是**协议常量** RDPGFX_MAX_META_REGION_COUNT（rdpgfx_common.h:47），
+# 服务端写入/客户端解码两头硬校验，超了报 error 87（ERROR_INVALID_PARAMETER）。
+# v2.9.14 误把它当性能取舍改成 16384 → 4K 直接连不进去（904）。
+# 现在改成「自适应网格」：步长从 64 起，块数超 1080 就翻倍，
+# 4K 用 128px 网格 = 30x17 = 510 块，覆盖率仍 100%，叠影照样根治。
+HAVE_V30=0
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v3.0-adaptivegrid"; then
+	HAVE_V30=1
+	echo "✅ 源库是 v3.0+（自适应网格整屏贴回，4K 可用）"
+fi
+
+# v2.9.16：自适应网格（v3.0 的前身，版本串已被 v3.0 取代）
+HAVE_V2916=0
+if [ "$HAVE_V30" = "1" ]; then
+	HAVE_V2916=1
+fi
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.16-adaptivegrid"; then
+	HAVE_V2916=1
+fi
+
+# v2.9.15：★★ 这道校验是为了堵住 v2.9.14 那个「版本串更新了、修复代码却没装进去」的坑。
+#
+# h264.c（整屏贴回的实际实现）编译进的是 **libfreerdp3.dylib**，
+# 而版本串在 mac_shadow.c 里（libfreerdp-shadow-subsystem3.dylib）。
+# v2.9.14 只更新了后者，前者 `cp` 路径写错、错误被 2>/dev/null 吞掉，
+# 结果：版本串显示 v2.9.14，但干活的代码还是 v2.9.13 的 → 4K 下叠影照旧。
+#
+# 教训：**只校验版本串是不够的**，必须校验修复代码本身在不在。
+# 下面直接查 libfreerdp3 里的 FULLPASTE 日志串 —— 那是新增代码的痕迹，
+# 旧库里一条都没有。
+CODEC_LIB="$FREERDP_SRC/lib/libfreerdp3.3.dylib"
+if [ ! -e "$CODEC_LIB" ]; then
+	echo "❌ 找不到 $CODEC_LIB"
+	exit 1
+fi
+if ! strings "$CODEC_LIB" 2>/dev/null | grep -q "avc420 FULLPASTE ok"; then
+	echo "❌ $CODEC_LIB 里没有整屏贴回的修复代码（缺 \"avc420 FULLPASTE ok\"）"
+	echo "   说明 h264.c 的改动没装进 libfreerdp3，只更新版本串是没用的。"
+	echo "   重新编译后把 build/libfreerdp/libfreerdp3.3.34.2.dylib 装到 $FREERDP_SRC/lib/"
+	exit 1
+fi
+echo "✅ libfreerdp3 含整屏贴回实现（avc420 FULLPASTE ok）"
+
+# v2.9.15：版本串（把「修复代码没装进去」这件事写进串里，便于一眼区分）
+HAVE_V2915=0
+if [ "$HAVE_V2916" = "1" ]; then
+	HAVE_V2915=1
+fi
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.15-fullpaste4k2"; then
+	HAVE_V2915=1
+	echo "✅ 源库是 v2.9.15+（整屏贴回代码确实已链接）"
+fi
+
+# v2.9.14：整屏贴回的块数阈值写错了（total <= 1080 抄自 detect_changes 的
+# 「块太多退化成单块」性能取舍），导致 4K 原生 surface（2040 块）整段逻辑
+# 被静默跳过 → 换台机器连 4K 时叠影原样复发。本版改成几何上限 16384。
+# ★ 必须排在最前：版本串单一标识、逐版替换。
+HAVE_V2914=0
+if [ "$HAVE_V2915" = "1" ]; then
+	HAVE_V2914=1
+fi
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.14-fullpaste4k"; then
+	HAVE_V2914=1
+	echo "✅ 源库是 v2.9.14+（AVC420 整屏贴回，4K 原生可用）"
+fi
+
 # v2.9.13：AVC420 有变化就整屏贴回（regionRects 列满），残影从源头消除。
 HAVE_V2913=0
+if [ "$HAVE_V2914" = "1" ]; then
+	HAVE_V2913=1
+fi
 if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.9.13-fullpaste"; then
 	HAVE_V2913=1
 	echo "✅ 源库是 v2.9.13+（AVC420 每次变化整屏贴回）"
