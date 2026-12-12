@@ -1,6 +1,6 @@
 ## 下载
 
-**MacRDP-2.9-arm64.dmg** — Apple Silicon（M 系列芯片）专用，macOS 26.0 及以上。
+**MacRDP-2.9.1-arm64.dmg** — Apple Silicon（M 系列芯片）专用，macOS 26.0 及以上。
 
 > Intel Mac 用户需要从[源码构建](../../#方式-b从源码构建)，暂未提供 Intel 预编译包。
 
@@ -100,6 +100,88 @@ fps: camera 55.6, sent 43.9, avg cost 22.27 ms, wanted 60
 | `camera` | ScreenCaptureKit 给了多少帧（抓屏侧是否达标） |
 | `sent` | 真正拷进 surface 并通知上游的帧数 |
 | `avg cost` | 每帧真实耗时（拷贝 + 脏矩形 + 编码，微秒级计时） |
+
+---
+
+## v2.9.1 修的：画面局部区域迟滞、错乱
+
+v2.9 颜色正常了，但客户端上偶尔有**一块区域停在旧画面**，和周围对不上。
+
+### 根因：编码器丢了帧，但没告诉上层
+
+`avc420_compress()` 里有一段专门为重发脏区准备的逻辑（`h264.c:568`）：
+
+```c
+rc = h264->subsystem->Compress(h264, pcYUVData, h264->iStride, ppDstData, pDstSize);
+if ((rc == 0) && h264->compressDropped)
+{
+    /* 编码器这次没真的收下这一帧：把输入参考缓冲退回去，
+       返回 2 让调用方把脏区塞回 invalidRegion 重新发 */
+    h264->encodingBuffer = !h264->encodingBuffer;
+    rc = 2;
+}
+```
+
+关键在于 `h264->compressDropped` —— **只有它被置位，丢帧才会被重新排队**。
+
+Media Foundation 的实现老老实实设了（`h264_mf.c:1405`）：
+
+```c
+if (!mf_encoder_rate_gate(h264, sys, bitRate, h264->RateControlMode))
+{
+    h264->compressDropped = TRUE;
+    return 0;
+}
+```
+
+**而 VideoToolbox 的实现里，这个标志从头到尾没被设置过。** 于是 VT 编码器
+返回 0（掉帧，或输出长度为 0）时，`shadow_client_send_avc420()` 看到
+`rc == 0` 就当成「画面没有变化」直接返回 —— 那块区域的更新被**永久丢弃**。
+
+AVC420 是整帧参考的 P 帧流，少喂一帧之后，后续所有帧的参考都偏了，
+表现出来就是某片区域停在旧内容、和周围错位。
+
+### 修法
+
+`h264_videotoolbox.m` 里补上这两行：
+
+```c
+h264->compressDropped = FALSE;      // 每次进来先清
+...
+if ((enc->length == 0) || (enc->length > UINT32_MAX))
+{
+    h264->compressDropped = TRUE;   // 告诉上层「这帧没发出」，让它重排脏区
+    return 0;
+}
+```
+
+这样丢帧后脏区会自动回到 `invalidRegion`，下一轮重新编码，画面不会留下
+不更新的死角。
+
+### 顺带修掉的一个构建坑
+
+`build-app.sh` 开头会 `rm -rf` 整个 App 包，但它**不负责拷 FreeRDP 库** ——
+库是由 `package-dmg.sh` 从 `~/Applications/freerdp` 取的。所以重编库之后
+必须把新的 `.dylib` 装回**那个**路径，往 `/Applications` 里拷会被下次构建冲掉。
+
+另外：这台机器上 Homebrew 的默认 OpenSSL 已经是 `openssl@4`，CMake 会
+自动链到 `libssl.4` / `libcrypto.4`，而 App 内嵌的是 `libssl.3`。运行期直接炸：
+
+```
+dyld: Symbol not found: _ASN1_STRING_get_length
+  Expected in: .../openssl@3/3.5.10/lib/libcrypto.3.dylib
+```
+
+（`_ASN1_STRING_get_length` 是 OpenSSL 4 才有的 API，3.x 里没有。）
+
+解决办法是重编时显式把 OpenSSL 指回 3：
+
+```bash
+cmake . -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3 \
+        -DOPENSSL_SSL_LIBRARY=/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib \
+        -DOPENSSL_CRYPTO_LIBRARY=/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib \
+        -DOPENSSL_INCLUDE_DIR=/opt/homebrew/opt/openssl@3/include
+```
 
 ---
 
