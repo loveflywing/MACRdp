@@ -1,22 +1,26 @@
 # FreeRDP shadow 补丁集
 
-针对 upstream **FreeRDP 3.34.2** 的 `server/shadow/Mac/` 目录，修八类互相独立的缺陷。
-三个补丁合起来才是完整改动，缺任何一个都会重现某类故障。
+针对 upstream **FreeRDP 3.34.2** 的 `server/shadow/` 目录，修八类互相独立的缺陷。
+
+**只打一个补丁就够了** —— `0001` 是全量补丁，改 5 个文件：
 
 ```bash
 cd /path/to/FreeRDP-3.34.2
-patch -p0 < 0001-mac-shadow-full.patch
-patch -p0 < 0002-mac-capture-display-id.patch
-patch -p0 < 0003-mac-shadow-header.patch
+patch -p1 < 0001-mac-shadow-full.patch
 ```
 
+> 早期是拆成 0001/0002/0003 三个补丁分步打的。从 **v2.8** 起已合并为一个：
+> 分步补丁的路径前缀不一致（`-p0` 与 `-p1` 混用）、且必须按顺序全打，
+> 少打一个就静默缺功能，实际是维护负担。旧的 `0002`/`0003` 已移入
+> `obsolete/`，**不要再用**。
+>
 > 补丁以 **源码包原版** 为基准（`FreeRDP-3.34.2.tar.gz` 解出来的文件）。
-> 已验证：三个补丁在干净源码上 `patch -p0` 全部干净应用（无 fuzz），
-> 结果与工作版本**字节级一致**（`cmp` 逐个比对 4 个文件，全部 OK）。
+> 已验证：在干净源码上 `patch -p1` 干净应用（无 fuzz），
+> 结果与工作版本**字节级一致**（逐文件 `diff` 比对 5 个文件，全部 OK）。
 >
 > ⚠️ **生成补丁时基线必须是真的源码包原版。** 曾经踩过一次：拿工作目录里
 > 残留的 `mac_shadow.c.orig` 当基线，而那个文件已被更早的改动污染（含 FPS 补丁、
-> 但缺其他补丁），生成出来的 0001 会在应用后**静默丢掉 FPS 功能**。
+> 但缺其他补丁），生成出来的补丁会在应用后**静默丢掉 FPS 功能**。
 > 判据：基线里不该有 `mac_shadow_fps` / `errno.h` 等本项目的东西。
 > ```bash
 > grep -c "mac_shadow_fps\|errno.h" mac_shadow.c   # 必须为 0
@@ -26,11 +30,18 @@ patch -p0 < 0003-mac-shadow-header.patch
 
 ## 补丁清单
 
-| 文件 | hunk | 改的是 | 负责修 |
-|---|---|---|---|
-| `0001-mac-shadow-full.patch` | 25 | `mac_shadow.c` | 按需抓屏 / 熄屏可连 / 唤醒显示器 / 抓屏重试 / **等比缩放补黑边（替代切模式）** / 抓屏失败不踢客户端 / **指针坐标按客户端会话尺寸换算 + surface 布局早退修复（v2.4）** |
-| `0002-mac-capture-display-id.patch` | 9 | `mac_capture.m`、`mac_capture.h` | 显示器 ID 漂移兜底 / 失败日志降噪 / **`destinationRect` + 背景色（黑边）** |
-| `0003-mac-shadow-header.patch` | 2 | `mac_shadow.h` | 新增 `captureRunning` / `vendor` / `model` / **`contentWidth/Height/Left/Top`** / **`clientWidth/Height`** 字段 |
+`0001-mac-shadow-full.patch` 是**全量**补丁，含以下 5 个文件的全部改动：
+
+| 文件 | 改的是什么 |
+|---|---|
+| `server/shadow/Mac/mac_shadow.c` | 主逻辑：按需抓屏 / 熄屏可连 / 唤醒显示器 / 抓屏重试 / 等比缩放补黑边 / 指针坐标换算 / 移动合并节流 / **光标回声抑制（v2.8）** / **帧率取证（v2.8）** |
+| `server/shadow/Mac/mac_shadow.h` | 结构体字段：`captureRunning` / `vendor` / `model` / `contentWidth/Height/Left/Top` / `clientWidth/Height` / **`echoSuppress*`（v2.8）** / **`stat*`（v2.8）** |
+| `server/shadow/Mac/mac_capture.m` | ScreenCaptureKit：显示器 ID 漂移兜底 / 失败日志降噪 / `destinationRect` + 背景色（黑边） |
+| `server/shadow/Mac/mac_capture.h` | 抓屏配置结构体 |
+| `server/shadow/shadow_encoder.c` | 编码器帧率上限（`maxFps` 不再写死 32） |
+
+> 注意：`mac_capture.m` 与 `mac_shadow.h` 的改动原属旧 `0002`/`0003`，
+> v2.8 起已并入 `0001`。
 
 ---
 
@@ -122,7 +133,7 @@ starting the screen capture: Start stream failed (CoreGraphicsErrorDomain 1003)
 
 - `mac_shadow_check_displays()` 里用 vendor+model+逻辑尺寸排除假变化
 - `mac_capture_find_display()` 里按 ID 找不到时，退一步按 vendor+model 找
-- `macShadowSubsystem` 新增 `vendor` / `model` 字段（补丁 0003）
+- `macShadowSubsystem` 新增 `vendor` / `model` 字段（原补丁 0003，已并入 0001）
 
 ---
 
@@ -528,9 +539,8 @@ screencapture -x -R 0,0,1920,40 during.png    # ESTABLISHED 后立刻截
 ```bash
 cd /path/to/FreeRDP-3.34.2
 
-for p in 0001-mac-shadow-full 0002-mac-capture-display-id 0003-mac-shadow-header; do
-    patch -p0 < /path/to/mac-rdp-public/patches/$p.patch
-done
+# 全量补丁，一个就够（-p1，路径带 a/ b/ 前缀）
+patch -p1 < /path/to/mac-rdp-public/patches/0001-mac-shadow-full.patch
 
 mkdir -p build && cd build
 cmake .. -DCMAKE_INSTALL_PREFIX="$HOME/Applications/freerdp" -DWITH_SERVER=ON -DWITH_SHADOW=ON

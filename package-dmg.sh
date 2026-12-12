@@ -67,6 +67,17 @@ if ! strings "$SRC_LIB" 2>/dev/null | grep -q "$PATCH_PROBE"; then
 fi
 echo "✅ 源库含本项目补丁（${PATCH_PROBE}）"
 
+# v2.8：验版本串能挡住「拿 v2.7 的库打 2.8 的包」。
+# 这一版修的是光标位置回传的**回声环路**（Mac 动鼠标抖动，像是在 mac 和
+# win 之间来回弹），并新增帧率取证日志（fps: camera/sent/avg cost）。
+# ★ 顺序同 v2.6：版本串是单一标识、逐版替换的，v2.8 必须先判，
+#   判过之后跳过所有老版本的检查。
+HAVE_V28=0
+if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.8-fps"; then
+	HAVE_V28=1
+	echo "✅ 源库是 v2.8（含光标回声抑制与帧率取证）"
+fi
+
 # v2.6：验版本串能挡住「拿 v2.5 的库打 2.6 的包」。
 # 这一版修的是黑边坐标换算（contentLeft 被减两次）与光标回传读错数据源。
 # ★ 注意顺序：版本串是**单一标识、逐版替换**的（v2.6 的库里不会再有
@@ -76,6 +87,10 @@ HAVE_V26=0
 if strings "$SRC_LIB" 2>/dev/null | grep -q "v2.6-borders"; then
 	HAVE_V26=1
 	echo "✅ 源库是 v2.6（含黑边坐标换算与光标回传修复）"
+fi
+# v2.8 已通过时，v2.6 的内容必然也在（版本串逐版替换，v2.8 涵盖 v2.6）
+if [ "$HAVE_V28" = "1" ]; then
+	HAVE_V26=1
 fi
 
 # v2.4 必须单独验：v2.3 的库也含上面那条，光验它挡不住「拿 v2.3 的库打 2.4 的包」。
@@ -113,6 +128,19 @@ if [ "$HAVE_V26" = "0" ]; then
 	echo "   这一版修的是：16:10 客户端连 16:9 Mac 时，画面底部映射不到位"
 	echo "   （鼠标够不到 Dock）、回传给客户端的坐标落进黑边、"
 	echo "   以及本机物理鼠标移动无法回传（『Mac 上动鼠标、Win 端指针不动』）。"
+	echo "   修法同上："
+	echo "     cd <FreeRDP 构建目录> && make install"
+	exit 1
+fi
+
+# v2.8 兜底：老校验都过了但仍不是 v2.8，说明拿的是 v2.7 或更早的库
+if [ "$HAVE_V28" = "0" ]; then
+	echo "❌ $SRC_LIB 不是 v2.8：缺光标回声抑制与帧率取证"
+	echo "   （找不到 \"v2.8-fps\" 版本串）"
+	echo ""
+	echo "   这一版修的是：本机（Mac）移动鼠标时指针抖动 —— "
+	echo "   客户端回显坐标 → 服务端投给系统 → 服务端又读系统光标发回去，"
+	echo "   形成一来一回的回声环路。同时新增 fps 取证日志（camera/sent/avg cost）。"
 	echo "   修法同上："
 	echo "     cd <FreeRDP 构建目录> && make install"
 	exit 1
